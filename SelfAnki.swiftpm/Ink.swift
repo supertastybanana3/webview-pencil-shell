@@ -1,0 +1,723 @@
+import UIKit
+import UIKit.UIGestureRecognizerSubclass
+import WebKit
+
+// Apple Pencil の書き込みを殻（ネイティブ）で描く（0.8〜）。中身（Web）の app/pen.mjs と同じ決まりを Swift で持つ
+// ・Pencil の 240Hz の点（coalesced）を全部拾い、先読み（predicted）を少しだけ足してペン先との遅れを詰める
+// ・線は点の列（ベクター）のまま持ち、拡大・縮小のたびに描き直す（ぼやけない）。太さは一定（ボールペン・補正なし）
+// ・消しゴムは線ごと。当たりは消しゴムが動いた線分と線の各区間の距離。丸の大きさは画面で一定
+// ・描いて止める（0.5秒）と図形（InkShapes）。図形になったあとの一画戻すは、まず手描きの形に戻す。直線は離すまで終わりの点がついてくる
+// ・囲って選択（GoodNotes の Circle to Select）: ペンのまま手描きで囲み、離して、その囲みの線を長押し → 選択（図形の線は不可）
+// ・投げ縄の道具: 囲んだ線を選ぶ。選んだものは Pencil か指でつかんで動かす。ページの「削除」で消す
+// ・一画戻す／先に進む: 書いた・消した・動かした・全部消した・囲って選択 の前の状態を積む（200回）
+// 中身とのやり取り: ページ → 殻 {ink: hello | zone | tool | style | clear | undo | redo | image | delsel | loopsel}、殻 → ページ onNative('ink', {...})
+// 位置はページの CSS px で持ち、カードの枠（zone）の左上を原点にする
+
+struct InkStroke {
+    var id: Int
+    var pts: [CGPoint]
+    var color: UIColor
+    var width: CGFloat
+    var box: CGRect
+    var shape: String?
+}
+
+final class InkOverlay: UIView {
+    var onLayout: (() -> Void)?
+    override func layoutSubviews() { super.layoutSubviews(); onLayout?() }
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+}
+
+// Pencil の触れ始めから離すまでを1本として受け取る。指は、選んだものをつかむときだけ受け取る（ほかはページへ）
+final class InkGesture: UIGestureRecognizer {
+    weak var ink: InkController?
+    private var tracked: UITouch?
+    private var active = false
+    init(ink: InkController) { self.ink = ink; super.init(target: nil, action: nil) }
+    // 手のひらが先に触れてページのスクロールなどが始まっていても、Pencil の線を負けさせない
+    override func canBePrevented(by preventing: UIGestureRecognizer) -> Bool { false }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if tracked != nil { for t in touches { ignore(t, for: event) }; return }
+        guard let t = touches.first else { return }
+        for o in touches where o !== t { ignore(o, for: event) }
+        tracked = t
+        state = .began
+        guard state == .began else { tracked = nil; return }
+        active = true
+        ink?.began(t, event)
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard active, let t = tracked, touches.contains(t) else { return }
+        ink?.moved(t, event)
+        state = .changed
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard active, let t = tracked, touches.contains(t) else { return }
+        active = false
+        ink?.ended(t, event, cancelled: false)
+        state = .ended
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard active, let t = tracked, touches.contains(t) else { return }
+        active = false
+        ink?.ended(t, event, cancelled: true)
+        state = .cancelled
+    }
+    // 終わりを知らせずに外された（ほかのジェスチャに負けた等）ときも、書きかけを片付ける
+    override func reset() {
+        if active { ink?.abortTouch() }
+        active = false; tracked = nil
+        super.reset()
+    }
+}
+
+@MainActor
+final class InkController: NSObject, UIGestureRecognizerDelegate {
+    enum Mode { case none, draw, erase, lasso, drag, pressed }
+    var sendJS: ((String) -> Void)?
+    private weak var webView: WKWebView?
+    private let overlay = InkOverlay()
+    private let box = CALayer()            // 画面に見えている範囲のカードの枠（はみ出た分・ページの部品の下は描かない）
+    private let content = CALayer()        // カードの枠そのもの（box の中で位置を合わせる）
+    private let boxMask = CAShapeLayer()
+    private var layers: [CAShapeLayer] = []
+    private let liveLayer = CAShapeLayer()
+    private let lassoLayer = CAShapeLayer()
+    private let selLayer = CAShapeLayer()
+    private let ring = CAShapeLayer()
+    private(set) var ready = false
+    private(set) var on = false
+    private var zone = CGRect.zero
+    private var holes: [CGRect] = []
+    private(set) var tool = "pen"
+    private var prevTool = "pen"
+    private var color = UIColor.black
+    private var width: CGFloat = 2
+    private var strokes: [InkStroke] = []
+    private var nextId = 1
+    private var undoStack: [[InkStroke]] = []
+    private var redoStack: [[InkStroke]] = []
+    private var mode = Mode.none
+    private var suppress = false           // 触れている途中で全部消した・戻した等 → 離すまで何もしない
+    private var live: [CGPoint] = []
+    private var liveRaw: [CGPoint] = []
+    private var liveShape: String?
+    private var liveColor = UIColor.black
+    private var liveWidth: CGFloat = 2
+    private var lassoPts: [CGPoint] = []
+    private var selIds = Set<Int>()
+    private var selBox: CGRect?
+    private var dragLast = CGPoint.zero
+    private var erasedThisTouch = false
+    private var lastEraser: CGPoint?
+    private var holdWork: DispatchWorkItem?
+    private var holdAnchor: CGPoint?
+    private var pressWork: DispatchWorkItem?
+    private var pressAnchor: CGPoint?
+    private var near = false
+    private(set) var contactCount = 0      // Pencil が触れた回数（スクイーズの取り消しで戻してよいかの判断に使う）
+    private var obs: [NSKeyValueObservation] = []
+    private var lastScale: CGFloat = 0
+    private var maskKey = ""
+    private var link: CADisplayLink?
+    private var linkUntil: CFTimeInterval = 0
+    private let eraserR: CGFloat = 14       // 画面での半径（pt）
+    private let holdSecs = 0.5, holdMove: CGFloat = 3, pressSecs = 0.45, pressMove: CGFloat = 4
+
+    func attach(_ wv: WKWebView) {
+        webView = wv
+        let scale = wv.traitCollection.displayScale > 0 ? wv.traitCollection.displayScale : 2
+        overlay.frame = wv.bounds
+        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        overlay.isUserInteractionEnabled = false
+        overlay.backgroundColor = .clear
+        overlay.onLayout = { [weak self] in self?.relayout() }
+        wv.addSubview(overlay)
+        for l in [box, content, boxMask, liveLayer, lassoLayer, selLayer, ring] as [CALayer] { l.contentsScale = scale; l.rasterizationScale = scale }
+        box.masksToBounds = true
+        box.mask = boxMask
+        box.isHidden = true
+        overlay.layer.addSublayer(box)
+        box.addSublayer(content)
+        style(liveLayer)
+        content.addSublayer(liveLayer)
+        for l in [lassoLayer, selLayer] {
+            l.fillColor = UIColor(red: 0.25, green: 0.61, blue: 1, alpha: 0.06).cgColor
+            l.strokeColor = UIColor(red: 0.25, green: 0.61, blue: 1, alpha: 0.95).cgColor
+            l.lineWidth = 1.2; l.lineDashPattern = [5, 4]
+            content.addSublayer(l)
+        }
+        ring.fillColor = UIColor(white: 0.5, alpha: 0.12).cgColor
+        ring.strokeColor = UIColor(white: 0.55, alpha: 0.95).cgColor
+        ring.lineWidth = 1
+        ring.isHidden = true
+        overlay.layer.addSublayer(ring)
+
+        let g = InkGesture(ink: self)
+        g.delegate = self
+        g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue), NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        g.cancelsTouchesInView = true
+        g.delaysTouchesBegan = true      // 受け取った Pencil の触れはページに渡さない（すぐ .began になるので遅れはない）
+        g.delaysTouchesEnded = false
+        wv.addGestureRecognizer(g)
+        let h = UIHoverGestureRecognizer(target: self, action: #selector(hover(_:)))
+        h.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]   // トラックパッドのポインタは数えない
+        h.delegate = self
+        wv.addGestureRecognizer(h)
+
+        let sv = wv.scrollView
+        obs = [
+            sv.observe(\.contentOffset) { [weak self] _, _ in MainActor.assumeIsolated { self?.kick() } },
+            sv.observe(\.contentSize) { [weak self] _, _ in MainActor.assumeIsolated { self?.kick() } },
+            sv.observe(\.zoomScale) { [weak self] _, _ in MainActor.assumeIsolated { self?.kick() } },
+        ]
+    }
+
+    // 拡大・スクロールの動きについていく: 何か動いたら、少しのあいだ毎フレーム位置を合わせる（拡大の跳ね返りなど KVO が来ない動きも拾う）
+    private func kick() {
+        relayout()
+        linkUntil = CACurrentMediaTime() + 0.6
+        if link == nil { let l = CADisplayLink(target: self, selector: #selector(tick)); l.add(to: .main, forMode: .common); link = l }
+    }
+    @objc private func tick() {
+        relayout()
+        if CACurrentMediaTime() > linkUntil { link?.invalidate(); link = nil }
+    }
+
+    // ---- ページの座標 ⇔ 画面（overlay）: 画面 = o + ページ × s ----
+    private func mapping() -> (o: CGPoint, s: CGFloat)? {
+        guard let wv = webView else { return nil }
+        let sv = wv.scrollView
+        if let cv = sv.subviews.first(where: { NSStringFromClass(type(of: $0)).contains("WKContentView") }) {
+            let o = cv.convert(CGPoint.zero, to: overlay), a = cv.convert(CGPoint(x: 1000, y: 0), to: overlay)
+            let s = (a.x - o.x) / 1000
+            if s > 0.01 { return (o, s) }
+        }
+        return (sv.convert(CGPoint.zero, to: overlay), max(sv.zoomScale, 0.01))
+    }
+    private func local(_ q: CGPoint, _ m: (o: CGPoint, s: CGFloat)) -> CGPoint {
+        CGPoint(x: (q.x - m.o.x) / m.s - zone.minX, y: (q.y - m.o.y) / m.s - zone.minY)
+    }
+    private func inZone(_ p: CGPoint) -> Bool {
+        let g = CGPoint(x: p.x + zone.minX, y: p.y + zone.minY)
+        return zone.contains(g) && !holes.contains { $0.contains(g) }
+    }
+    private var scale: CGFloat { max(lastScale, 0.01) }
+
+    // ---- 描く ----
+    private func style(_ l: CAShapeLayer) {
+        l.fillColor = nil; l.lineCap = .round; l.lineJoin = .round
+        l.contentsScale = overlay.layer.contentsScale
+    }
+    // 点を中点でつなぐ2次曲線（ページの pen.mjs と同じ形）
+    static func path(_ pts: [CGPoint], _ s: CGFloat) -> CGPath {
+        let p = CGMutablePath()
+        guard let f = pts.first else { return p }
+        func sc(_ q: CGPoint) -> CGPoint { CGPoint(x: q.x * s, y: q.y * s) }
+        p.move(to: sc(f))
+        if pts.count < 3 { p.addLine(to: sc(pts.last!)); return p }
+        for i in 1..<(pts.count - 1) {
+            let a = pts[i], b = pts[i + 1]
+            p.addQuadCurve(to: sc(CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)), control: sc(a))
+        }
+        p.addLine(to: sc(pts.last!))
+        return p
+    }
+    private func paint(_ l: CAShapeLayer, _ st: InkStroke, _ s: CGFloat) {
+        l.path = Self.path(st.pts, s)
+        l.strokeColor = st.color.cgColor
+        l.lineWidth = st.width * s
+        let picked = selIds.contains(st.id)
+        l.shadowColor = UIColor(red: 0.25, green: 0.61, blue: 1, alpha: 1).cgColor
+        l.shadowOffset = .zero; l.shadowRadius = picked ? 2.5 : 0; l.shadowOpacity = picked ? 0.95 : 0
+    }
+    private func newLayer(_ st: InkStroke) -> CAShapeLayer {
+        let l = CAShapeLayer(); style(l); paint(l, st, scale); content.insertSublayer(l, below: liveLayer); return l
+    }
+    // 線の並びが大きく変わったとき（戻した・進んだ・全部消した）は作り直す
+    private func syncLayers() {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        for l in layers { l.removeFromSuperlayer() }
+        layers = strokes.map { newLayer($0) }
+        paintSel()
+        CATransaction.commit()
+    }
+    func relayout() {
+        guard let m = mapping() else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if overlay.superview?.subviews.last !== overlay { overlay.superview?.bringSubviewToFront(overlay) }
+        let s = m.s, show = ready && on
+        box.isHidden = !show
+        // 枠は画面に見えている所だけ（5倍に拡大しても、隠すための重ね合わせが画面より大きくならない）
+        let zoneScreen = CGRect(x: m.o.x + zone.minX * s, y: m.o.y + zone.minY * s, width: zone.width * s, height: zone.height * s)
+        let vis = zoneScreen.intersection(overlay.bounds)
+        let visR = vis.isNull ? CGRect.zero : vis
+        box.frame = visR
+        content.frame = CGRect(x: zoneScreen.minX - visR.minX, y: zoneScreen.minY - visR.minY, width: zoneScreen.width, height: zoneScreen.height)
+        let key = "\(visR)|\(zoneScreen.origin)|\(s)|\(holes)"
+        if key != maskKey {
+            maskKey = key
+            var path = CGPath(rect: CGRect(origin: .zero, size: visR.size), transform: nil)
+            for h in holes {
+                let r = CGRect(x: m.o.x + h.minX * s - visR.minX, y: m.o.y + h.minY * s - visR.minY, width: h.width * s, height: h.height * s)
+                path = path.subtracting(CGPath(rect: r, transform: nil))
+            }
+            boxMask.path = path
+        }
+        if abs(s - lastScale) > 0.0001 {
+            lastScale = s
+            for (l, st) in zip(layers, strokes) { paint(l, st, s) }
+            drawLive([]); drawLasso(); paintSel()
+        }
+        if !show { ring.isHidden = true }
+        CATransaction.commit()
+    }
+    private func drawLive(_ predicted: [CGPoint]) {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if live.isEmpty { liveLayer.path = nil }
+        else { paint(liveLayer, InkStroke(id: 0, pts: live + predicted, color: liveColor, width: liveWidth, box: .zero, shape: nil), scale) }
+        CATransaction.commit()
+    }
+    private func drawLasso() {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if lassoPts.count < 2 { lassoLayer.path = nil }
+        else { let p = CGMutablePath(); p.addPath(Self.path(lassoPts, scale)); p.closeSubpath(); lassoLayer.path = p }
+        CATransaction.commit()
+    }
+    private func paintSel() {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if let b = selBox { let s = scale, m: CGFloat = 6; selLayer.path = CGPath(rect: CGRect(x: (b.minX - m) * s, y: (b.minY - m) * s, width: (b.width + 2 * m) * s, height: (b.height + 2 * m) * s), transform: nil) }
+        else { selLayer.path = nil }
+        for (l, st) in zip(layers, strokes) { let picked = selIds.contains(st.id); l.shadowRadius = picked ? 2.5 : 0; l.shadowOpacity = picked ? 0.95 : 0 }
+        CATransaction.commit()
+    }
+    private func showRing(at q: CGPoint?, _ m: (o: CGPoint, s: CGFloat)?) {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if let q, let m, tool == "eraser", ready, on, inZone(local(q, m)) {
+            let r = eraserR
+            ring.path = CGPath(ellipseIn: CGRect(x: q.x - r, y: q.y - r, width: 2 * r, height: 2 * r), transform: nil)
+            ring.isHidden = false
+        } else { ring.isHidden = true }
+        CATransaction.commit()
+    }
+
+    // ---- 入力 ----
+    func accepts(_ t: UITouch) -> Bool {
+        guard ready, on, let m = mapping() else { return false }
+        let p = local(t.preciseLocation(in: overlay), m)
+        if t.type == .direct {   // 指: 選んだものの上だけ
+            guard let b = selBox else { return false }
+            let r = 10 / m.s; return b.insetBy(dx: -r, dy: -r).contains(p) && inZone(p)
+        }
+        return inZone(p)
+    }
+    private func points(_ ts: [UITouch], _ m: (o: CGPoint, s: CGFloat)) -> [CGPoint] { ts.map { local($0.preciseLocation(in: overlay), m) } }
+    // 先読みは先頭2点まで、最後の本当の点から画面で 12pt 以内だけ（漢字の折れで先走って戻るチラつきを抑える）
+    private func predicted(_ t: UITouch, _ e: UIEvent, _ m: (o: CGPoint, s: CGFloat)) -> [CGPoint] {
+        guard let last = live.last else { return [] }
+        return points(Array((e.predictedTouches(for: t) ?? []).prefix(2)), m).filter { hypot($0.x - last.x, $0.y - last.y) * m.s <= 12 }
+    }
+    func began(_ t: UITouch, _ e: UIEvent) {
+        send(["down": 1])
+        if t.type == .pencil { contactCount += 1 }
+        suppress = false
+        guard let m = mapping() else { suppress = true; return }
+        if abs(m.s - lastScale) > 0.0001 { relayout() }
+        let pts = points(e.coalescedTouches(for: t) ?? [t], m)
+        guard let p0 = pts.last else { suppress = true; return }
+        if let b = selBox {
+            let r = 10 / m.s
+            if b.insetBy(dx: -r, dy: -r).contains(p0) { startDrag(p0); return }
+            if t.type == .direct { suppress = true; return }
+            clearSel()
+        }
+        if t.type == .direct { suppress = true; return }
+        switch tool {
+        case "eraser":
+            mode = .erase; erasedThisTouch = false; lastEraser = nil
+            eraseAlong(pts, m.s); showRing(at: t.preciseLocation(in: overlay), m)
+        case "lasso":
+            mode = .lasso; lassoPts = pts; drawLasso()
+        default:
+            mode = .draw; live = []; liveRaw = []; liveShape = nil; liveColor = color; liveWidth = width
+            add(pts, m.s); drawLive(predicted(t, e, m))
+            holdAnchor = nil; armHold(p0, m.s)
+            armPress(p0, m.s)
+        }
+    }
+    func moved(_ t: UITouch, _ e: UIEvent) {
+        if suppress { return }
+        guard let m = mapping() else { return }
+        let pts = points(e.coalescedTouches(for: t) ?? [t], m)
+        guard let p = pts.last else { return }
+        switch mode {
+        case .drag: moveDrag(p)
+        case .erase: eraseAlong(pts, m.s); showRing(at: t.preciseLocation(in: overlay), m)
+        case .lasso: lassoPts += pts; drawLasso()
+        case .draw:
+            if let a = pressAnchor, hypot(p.x - a.x, p.y - a.y) * m.s >= pressMove { pressWork?.cancel(); pressWork = nil; pressAnchor = nil }
+            if let shape = liveShape {   // 図形になったあと: 直線は終わりの点がペン先についてくる。ほかは変えない
+                if shape == "line", live.count == 2 { live[1] = p; drawLive([]) }
+                return
+            }
+            add(pts, m.s); drawLive(predicted(t, e, m)); armHold(p, m.s)
+        case .pressed, .none: break
+        }
+    }
+    func ended(_ t: UITouch, _ e: UIEvent, cancelled: Bool) {
+        defer { send(["up": 1]); mode = .none; suppress = false }
+        holdWork?.cancel(); holdWork = nil; holdAnchor = nil
+        pressWork?.cancel(); pressWork = nil; pressAnchor = nil
+        if suppress { live = []; drawLive([]); lassoPts = []; drawLasso(); return }
+        switch mode {
+        case .drag: endDrag()
+        case .erase:
+            lastEraser = nil; showRing(at: nil, nil)
+            if erasedThisTouch { sendCount() }
+        case .lasso:
+            let poly = lassoPts; lassoPts = []; drawLasso()
+            if !cancelled { setSel(lassoPick(poly)) }
+        case .draw:
+            if !cancelled, liveShape == nil, let m = mapping() { add(points(e.coalescedTouches(for: t) ?? [t], m), m.s) }
+            if !live.isEmpty && !cancelled { commitLive() }
+            live = []; liveRaw = []; liveShape = nil; drawLive([])
+        case .pressed, .none: break
+        }
+    }
+    func abortTouch() {
+        holdWork?.cancel(); holdWork = nil; holdAnchor = nil; pressWork?.cancel(); pressWork = nil; pressAnchor = nil
+        if mode == .drag { endDrag() }
+        live = []; liveRaw = []; liveShape = nil; drawLive([]); lassoPts = []; drawLasso()
+        lastEraser = nil; showRing(at: nil, nil)
+        if mode == .erase && erasedThisTouch { sendCount() }
+        mode = .none; suppress = false
+        send(["up": 1])
+    }
+    private func commitLive() {
+        pushUndo()
+        if liveShape != nil, !liveRaw.isEmpty {   // 一画戻すで、まず手描きの形に戻るように（手描きを置いた状態を1つはさむ）
+            undoStack.append(strokes + [InkStroke(id: nextId, pts: liveRaw, color: liveColor, width: liveWidth, box: bounds(liveRaw), shape: nil)])
+            nextId += 1
+        }
+        let st = InkStroke(id: nextId, pts: live, color: liveColor, width: liveWidth, box: bounds(live), shape: liveShape)
+        nextId += 1
+        strokes.append(st)
+        CATransaction.begin(); CATransaction.setDisableActions(true); layers.append(newLayer(st)); CATransaction.commit()
+        sendCount()
+    }
+    private func add(_ pts: [CGPoint], _ s: CGFloat) {
+        let min2 = pow(0.3 / max(s, 0.01), 2)
+        for p in pts {
+            if let q = live.last, (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y) < min2 { continue }
+            live.append(p)
+        }
+    }
+    private func bounds(_ pts: [CGPoint]) -> CGRect {
+        var r = CGRect.null
+        for p in pts { r = r.union(CGRect(x: p.x, y: p.y, width: 0, height: 0)) }
+        return r
+    }
+    private func pushUndo() {
+        undoStack.append(strokes)
+        if undoStack.count > 200 { undoStack.removeFirst(undoStack.count - 200) }
+        redoStack = []
+    }
+
+    // ---- 描いて止める（図形）----
+    private func armHold(_ p: CGPoint, _ s: CGFloat) {
+        if let a = holdAnchor, hypot(p.x - a.x, p.y - a.y) * s < holdMove { return }
+        holdWork?.cancel(); holdAnchor = p
+        let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.holdFired() } }
+        holdWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + holdSecs, execute: w)
+    }
+    private func holdFired() {
+        holdWork = nil
+        guard mode == .draw, liveShape == nil, pressWork == nil, let r = InkShapes.recognize(live) else { return }
+        liveRaw = live; live = r.pts; liveShape = r.kind; drawLive([])
+    }
+
+    // ---- 囲って選択（手描きで閉じた囲みの線を長押し）----
+    private func isLoop(_ s: InkStroke) -> Bool {
+        if s.shape != nil || s.pts.count < 8 { return false }
+        let size = max(s.box.width, s.box.height); if size < 24 { return false }
+        let a = s.pts[0], b = s.pts[s.pts.count - 1]
+        return hypot(a.x - b.x, a.y - b.y) < 0.3 * size
+    }
+    private func loopAt(_ p: CGPoint, rScreen: CGFloat) -> (loopId: Int, inside: Set<Int>)? {
+        let r = rScreen / scale
+        for s in strokes.reversed() where isLoop(s) && hits(s, p, p, r + s.width / 2) {
+            let inside = lassoPick(s.pts, excluding: s.id)
+            if !inside.isEmpty { return (s.id, inside) }
+        }
+        return nil
+    }
+    private func armPress(_ p: CGPoint, _ s: CGFloat) {
+        pressWork?.cancel(); pressWork = nil; pressAnchor = nil
+        guard loopAt(p, rScreen: 12) != nil else { return }
+        pressAnchor = p
+        let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.pressFired() } }
+        pressWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + pressSecs, execute: w)
+    }
+    private func pressFired() {
+        pressWork = nil
+        guard mode == .draw, let a = pressAnchor, let L = loopAt(a, rScreen: 12) else { return }
+        pressAnchor = nil; holdWork?.cancel(); holdWork = nil
+        live = []; liveRaw = []; liveShape = nil; drawLive([])
+        mode = .pressed
+        loopToSel(L)
+    }
+    private func loopToSel(_ L: (loopId: Int, inside: Set<Int>)) {
+        pushUndo()
+        if let i = strokes.firstIndex(where: { $0.id == L.loopId }) {
+            strokes.remove(at: i)
+            if i < layers.count { layers.remove(at: i).removeFromSuperlayer() }
+        }
+        setSel(L.inside)
+        sendCount()
+    }
+
+    // ---- 投げ縄・選んだもの ----
+    private static func inPoly(_ p: CGPoint, _ poly: [CGPoint]) -> Bool {
+        var c = false; var j = poly.count - 1
+        for i in 0..<poly.count {
+            let a = poly[i], b = poly[j]
+            if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { c.toggle() }
+            j = i
+        }
+        return c
+    }
+    // 線の点の半分以上が囲みの中なら選ぶ
+    private func lassoPick(_ poly: [CGPoint], excluding: Int? = nil) -> Set<Int> {
+        guard poly.count >= 3 else { return [] }
+        var out = Set<Int>()
+        for s in strokes where s.id != excluding {
+            let n = s.pts.reduce(0) { $0 + (Self.inPoly($1, poly) ? 1 : 0) }
+            if n * 2 >= s.pts.count { out.insert(s.id) }
+        }
+        return out
+    }
+    private func setSel(_ ids: Set<Int>) {
+        selIds = ids
+        var b = CGRect.null
+        for s in strokes where ids.contains(s.id) { b = b.union(s.box) }
+        selBox = ids.isEmpty || b.isNull ? nil : b
+        if selBox == nil { selIds = [] }
+        paintSel(); sendSel()
+    }
+    private func clearSel() { if selBox != nil || !selIds.isEmpty { setSel([]) } }
+    private func sendSel() {
+        if let b = selBox { send(["sel": [b.minX, b.minY, b.width, b.height]]) } else { send(["sel": NSNull()]) }
+    }
+    private func startDrag(_ p: CGPoint) {
+        pushUndo(); dragLast = p; mode = .drag
+        holdWork?.cancel(); pressWork?.cancel()
+    }
+    private func moveDrag(_ p: CGPoint) {
+        let dx = p.x - dragLast.x, dy = p.y - dragLast.y; dragLast = p
+        if dx == 0 && dy == 0 { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        for i in strokes.indices where selIds.contains(strokes[i].id) {
+            strokes[i].pts = strokes[i].pts.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+            strokes[i].box = strokes[i].box.offsetBy(dx: dx, dy: dy)
+            if i < layers.count { paint(layers[i], strokes[i], scale) }
+        }
+        selBox = selBox?.offsetBy(dx: dx, dy: dy)
+        CATransaction.commit()
+        paintSel()
+    }
+    private func endDrag() { sendSel(); sendCount() }
+    private func deleteSel() {
+        guard !selIds.isEmpty else { return }
+        pushUndo()
+        strokes.removeAll { selIds.contains($0.id) }
+        selIds = []; selBox = nil
+        syncLayers(); sendSel(); sendCount()
+    }
+
+    // ---- 消しゴム（線ごと） ----
+    private func eraseAlong(_ pts: [CGPoint], _ s: CGFloat) {
+        let R = eraserR / max(s, 0.01)
+        var removed = false
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        for p in pts {
+            if !inZone(p) { lastEraser = nil; continue }   // ページの部品（質問の窓など）の下は消さない
+            let a = lastEraser ?? p
+            lastEraser = p
+            let seg = CGRect(x: min(a.x, p.x), y: min(a.y, p.y), width: abs(a.x - p.x), height: abs(a.y - p.y))
+            var i = strokes.count - 1
+            while i >= 0 {
+                let st = strokes[i], reach = R + st.width / 2
+                if st.box.insetBy(dx: -reach, dy: -reach).intersects(seg.insetBy(dx: -0.5, dy: -0.5)) && hits(st, a, p, reach) {
+                    if !erasedThisTouch && !removed { pushUndo() }
+                    strokes.remove(at: i)
+                    if i < layers.count { layers.remove(at: i).removeFromSuperlayer() }
+                    removed = true
+                }
+                i -= 1
+            }
+        }
+        CATransaction.commit()
+        if removed {
+            erasedThisTouch = true
+            if !selIds.isEmpty { setSel(selIds.filter { id in strokes.contains { $0.id == id } }) }
+        }
+    }
+    private func hits(_ st: InkStroke, _ a: CGPoint, _ b: CGPoint, _ r: CGFloat) -> Bool {
+        let pts = st.pts
+        if pts.count == 1 { return Self.segDist(a, b, pts[0], pts[0]) <= r }
+        for i in 1..<pts.count where Self.segDist(a, b, pts[i - 1], pts[i]) <= r { return true }
+        return false
+    }
+    static func segDist(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ d: CGPoint) -> CGFloat {
+        func cross(_ o: CGPoint, _ p: CGPoint, _ q: CGPoint) -> CGFloat { (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x) }
+        let d1 = cross(c, d, a), d2 = cross(c, d, b), d3 = cross(a, b, c), d4 = cross(a, b, d)
+        if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)) { return 0 }
+        return min(InkShapes.ptSegD(a, c, d), InkShapes.ptSegD(b, c, d), InkShapes.ptSegD(c, a, b), InkShapes.ptSegD(d, a, b))
+    }
+
+    // ---- スクイーズ（Pencil Pro）: 消しゴム ⇔ 前の道具。殻の中で切り替えて、ページには道具の印を変えてもらうだけ ----
+    func toggleEraser(at hoverPoint: CGPoint?) {
+        let to = tool == "eraser" ? prevTool : "eraser"
+        if to == "eraser" {
+            if mode == .draw, !live.isEmpty {   // 書き始めてから合図が届いた → その線は残さず、なぞった所を消す
+                let pts = liveRaw.isEmpty ? live : liveRaw
+                live = []; liveRaw = []; liveShape = nil; drawLive([])
+                holdWork?.cancel(); pressWork?.cancel()
+                mode = .erase; erasedThisTouch = false; lastEraser = nil
+                eraseAlong(pts, scale)
+            } else if mode == .lasso { suppress = true; lassoPts = []; drawLasso() }
+        } else if mode == .erase {
+            suppress = true; lastEraser = nil   // 消している途中でペンに戻した → 離すまで消さない
+            if erasedThisTouch { sendCount() }
+        }
+        setTool(to)
+        send(["tool": to])
+        if to == "eraser", let hp = hoverPoint, let wv = webView { showRing(at: wv.convert(hp, to: overlay), mapping()) }
+    }
+    private func setTool(_ t: String) {
+        guard t != tool else { return }
+        if tool != "eraser" { prevTool = tool }
+        tool = t
+        if t != "eraser" { showRing(at: nil, nil) }
+        if t != "lasso" { clearSel() }
+    }
+
+    @objc private func hover(_ g: UIHoverGestureRecognizer) {
+        switch g.state {
+        case .began, .changed:
+            if !near { near = true; send(["near": 1]) }
+            if mode != .erase { showRing(at: g.location(in: overlay), mapping()) }
+        default:
+            if near { near = false; send(["near": 0]) }
+            if mode != .erase { showRing(at: nil, nil) }
+        }
+    }
+
+    // ---- 受け取り口の決まり ----
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if g is InkGesture { return (touch.type == .pencil || touch.type == .direct) && accepts(touch) }
+        return true
+    }
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith o: UIGestureRecognizer) -> Bool {
+        !(g is InkGesture)   // 浮かせた Pencil の丸はページの動きと同時でよい。描いている間はページを動かさない
+    }
+
+    // ---- ページとのやり取り ----
+    // 触れている途中で線の並びが外から変わった（全部消した・戻した・進んだ・読み直した）→ そのタッチは離すまで何もしない
+    private func interrupt() {
+        if mode != .none { suppress = true }
+        holdWork?.cancel(); holdWork = nil; pressWork?.cancel(); pressWork = nil
+        live = []; liveRaw = []; liveShape = nil; drawLive([]); lassoPts = []; drawLasso()
+        lastEraser = nil; showRing(at: nil, nil)
+    }
+    func handle(_ d: [String: Any]) {
+        switch d["ink"] as? String {
+        case "hello":
+            ready = true
+            relayout()
+            send(["ready": 1, "ver": 2])
+            sendCount()
+        case "zone":
+            on = d["on"] as? Bool ?? false
+            zone = Self.parseRect(d["rect"]) ?? .zero
+            holes = (d["holes"] as? [Any] ?? []).compactMap { Self.parseRect($0) }
+            relayout()
+            if !on { interrupt() }
+        case "tool":
+            if let t = d["tool"] as? String, ["pen", "eraser", "lasso"].contains(t), t != tool {
+                if mode != .none { interrupt() }
+                setTool(t)
+            }
+        case "style":
+            if let c = Self.parseColor(d["color"]) { color = c }
+            if let w = (d["width"] as? NSNumber)?.doubleValue, w > 0 { width = CGFloat(w) }
+        case "clear":
+            interrupt()
+            if d["undoable"] as? Bool == true { if !strokes.isEmpty { pushUndo() } } else { undoStack = []; redoStack = [] }
+            strokes = []; selIds = []; selBox = nil
+            syncLayers(); sendSel(); sendCount()
+        case "undo":
+            interrupt()
+            if let s = undoStack.popLast() { redoStack.append(strokes); strokes = s; selIds = []; selBox = nil; syncLayers(); sendSel(); sendCount() }
+        case "redo":
+            interrupt()
+            if let s = redoStack.popLast() { undoStack.append(strokes); strokes = s; selIds = []; selBox = nil; syncLayers(); sendSel(); sendCount() }
+        case "delsel":
+            deleteSel()
+        case "loopsel":   // ページで指の長押しを見た（指は殻に来ない）→ そこに囲みの線があれば選択に
+            if let x = (d["x"] as? NSNumber)?.doubleValue, let y = (d["y"] as? NSNumber)?.doubleValue, mode == .none,
+               let L = loopAt(CGPoint(x: x, y: y), rScreen: 18) { loopToSel(L) }
+        case "image":
+            let id = (d["id"] as? NSNumber)?.intValue ?? 0
+            let img: Any = image(bg: Self.parseColor(d["bg"]) ?? .white).map { $0 as Any } ?? NSNull()
+            send(["image": img, "id": id])
+        default: break
+        }
+    }
+    // 新しいページになった（開き直し・更新）→ 中身がまた hello と言うまで描かない
+    func reset() {
+        interrupt()
+        ready = false; on = false; tool = "pen"; prevTool = "pen"
+        strokes = []; undoStack = []; redoStack = []; selIds = []; selBox = nil; maskKey = ""
+        syncLayers(); relayout()
+    }
+    private func sendCount() { send(["count": strokes.count, "canUndo": !undoStack.isEmpty, "canRedo": !redoStack.isEmpty]) }
+    private func send(_ o: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: o), let s = String(data: data, encoding: .utf8) else { return }
+        sendJS?("window.onNative && window.onNative('ink', \(s))")
+    }
+    // 書き込みを画像に（質問に添える用。幅は 1400px まで）
+    private func image(bg: UIColor) -> String? {
+        guard zone.width > 1, zone.height > 1 else { return nil }
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = min(2, 1400 / zone.width)
+        fmt.opaque = true
+        let size = zone.size, list = strokes
+        let img = UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
+            bg.setFill(); ctx.fill(CGRect(origin: .zero, size: size))
+            let c = ctx.cgContext
+            c.setLineCap(.round); c.setLineJoin(.round)
+            for st in list { c.addPath(Self.path(st.pts, 1)); c.setStrokeColor(st.color.cgColor); c.setLineWidth(st.width); c.strokePath() }
+        }
+        guard let data = img.jpegData(compressionQuality: 0.85) else { return nil }
+        return "data:image/jpeg;base64," + data.base64EncodedString()
+    }
+    static func parseRect(_ v: Any?) -> CGRect? {
+        guard let a = v as? [Any], a.count == 4 else { return nil }
+        let n = a.compactMap { ($0 as? NSNumber)?.doubleValue }
+        guard n.count == 4, n[2] >= 0, n[3] >= 0 else { return nil }
+        return CGRect(x: n[0], y: n[1], width: n[2], height: n[3])
+    }
+    // "#rgb" "#rrggbb" "#rrggbbaa" だけ（ページは色を hex で送る）
+    static func parseColor(_ v: Any?) -> UIColor? {
+        guard var s = v as? String, s.hasPrefix("#") else { return nil }
+        s.removeFirst()
+        if s.count == 3 { s = s.map { "\($0)\($0)" }.joined() }
+        guard s.count == 6 || s.count == 8, let n = UInt64(s, radix: 16) else { return nil }
+        let a = s.count == 8 ? CGFloat(n & 0xff) / 255 : 1
+        let rgb = s.count == 8 ? n >> 8 : n
+        return UIColor(red: CGFloat((rgb >> 16) & 0xff) / 255, green: CGFloat((rgb >> 8) & 0xff) / 255, blue: CGFloat(rgb & 0xff) / 255, alpha: a)
+    }
+}

@@ -1,0 +1,61 @@
+name: build
+# WKWebView の殻（iPad 用）を組み立てる。署名はしない（入れるときに自分の Apple ID で署名する）
+# 必要な secret（Settings → Secrets and variables → Actions）:
+#   APP_HOST      中身のサイトのホスト名
+#   APP_TOKEN     中身の合言葉（クッキー sa に入れる）
+#   BUNDLE_ID     bundle identifier
+#   EXTRA_HOSTS   ほかに Service Worker を動かすホスト（なければ空・カンマ区切り）
+#   ARTIFACT_KEY  出来上がりを暗号化する鍵（IPA には合言葉が入るので、そのまま置かない）
+# 値はログに出さない（plutil や echo で中身を出さない）
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versions
+        run: |
+          sw_vers
+          xcodebuild -version
+      - name: Build
+        working-directory: SelfAnki.swiftpm
+        env:
+          APP_HOST: ${{ secrets.APP_HOST }}
+          APP_TOKEN: ${{ secrets.APP_TOKEN }}
+        run: |
+          test -n "$APP_HOST" && test -n "$APP_TOKEN" || { echo "::error::secret APP_HOST / APP_TOKEN がありません"; exit 1; }
+          printf 'enum AppConfig { static let host = "%s" }\n' "$APP_HOST" > Config.swift
+          printf 'enum SelfAnkiSecret { static let token = "%s" }\n' "$APP_TOKEN" > Secret.swift
+          xcodebuild -scheme SelfAnki -destination 'generic/platform=iOS' \
+            -configuration Release -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee "$RUNNER_TEMP/build.log" | grep -E "error:|warning: .*(Ink|ContentView|InkShapes)|BUILD (SUCCEEDED|FAILED)" || true
+          grep -q "BUILD SUCCEEDED" "$RUNNER_TEMP/build.log"
+      - name: Package (encrypted)
+        env:
+          APP_HOST: ${{ secrets.APP_HOST }}
+          BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
+          EXTRA_HOSTS: ${{ secrets.EXTRA_HOSTS }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          test -n "$BUNDLE_ID" && test -n "$ARTIFACT_KEY" || { echo "::error::secret BUNDLE_ID / ARTIFACT_KEY がありません"; exit 1; }
+          app=$(find "$RUNNER_TEMP/dd" -maxdepth 6 -type d -path "*Release-iphoneos/*.app" | head -1)
+          P="$app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$P"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string 暗記" "$P" 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName 暗記" "$P"
+          /usr/libexec/PlistBuddy -c "Delete :WKAppBoundDomains" "$P" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :WKAppBoundDomains array" -c "Add :WKAppBoundDomains:0 string $APP_HOST" "$P"
+          i=1; IFS=','; for h in $EXTRA_HOSTS; do [ -n "$h" ] && /usr/libexec/PlistBuddy -c "Add :WKAppBoundDomains:$i string $h" "$P" && i=$((i+1)); done; unset IFS
+          echo "version: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$P") ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$P"))"
+          mkdir -p "$RUNNER_TEMP/pkg/Payload" out && cp -R "$app" "$RUNNER_TEMP/pkg/Payload/"
+          (cd "$RUNNER_TEMP/pkg" && zip -qry "$RUNNER_TEMP/app.ipa" Payload)
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$RUNNER_TEMP/app.ipa" -out out/app.ipa.enc -pass env:ARTIFACT_KEY
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipa-encrypted
+          path: out/app.ipa.enc
+          retention-days: 3
