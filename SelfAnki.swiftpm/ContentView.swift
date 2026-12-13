@@ -99,7 +99,7 @@ final class KeyWebView: WKWebView {
 struct WebShell: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> WKWebView {
+    func makeUIView(context: Context) -> UIView {
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []   // 音声の自動再生
@@ -120,13 +120,20 @@ struct WebShell: UIViewRepresentable {
         wv.addInteraction(pi)
         context.coordinator.webView = wv
         context.coordinator.ink.sendJS = { [weak wv] js in wv?.evaluateJavaScript(js, completionHandler: nil) }
-        context.coordinator.ink.attach(wv)
+        // 書き込みの受け口は WKWebView の外側（入れ物）に付ける。WKWebView の中に付けたジェスチャは、ページの JS がタッチを
+        // preventDefault すると WebKit に止められる（0.8 の最初の版で書き始めしか出なかった）
+        let host = UIView(frame: .zero)
+        host.backgroundColor = .black
+        wv.frame = host.bounds
+        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        host.addSubview(wv)
+        context.coordinator.ink.attach(wv, container: host)
         context.coordinator.watchKeyboard()
         context.coordinator.load()
-        return wv
+        return host
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: UIView, context: Context) {}
 
     @MainActor
     final class Coordinator: NSObject, UIPencilInteractionDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {

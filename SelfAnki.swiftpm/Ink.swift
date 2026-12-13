@@ -123,16 +123,24 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var linkUntil: CFTimeInterval = 0
     private let eraserR: CGFloat = 14       // 画面での半径（pt）
     private let holdSecs = 0.5, holdMove: CGFloat = 3, pressSecs = 0.45, pressMove: CGFloat = 4
+    private var diagLeft = 12, diagMoves = 0, diagStart: CFTimeInterval = 0
+    private func diag(_ ev: String, _ extra: [String: Any] = [:]) {
+        guard diagLeft > 0 else { return }
+        diagLeft -= 1
+        var o: [String: Any] = ["ev": ev, "moves": diagMoves, "ms": Int((CACurrentMediaTime() - diagStart) * 1000), "mode": "\(mode)", "pts": live.count, "sup": suppress, "tool": tool]
+        for (k, v) in extra { o[k] = v }
+        send(["diag": o])
+    }
 
-    func attach(_ wv: WKWebView) {
+    func attach(_ wv: WKWebView, container: UIView) {
         webView = wv
         let scale = wv.traitCollection.displayScale > 0 ? wv.traitCollection.displayScale : 2
-        overlay.frame = wv.bounds
+        overlay.frame = container.bounds
         overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         overlay.isUserInteractionEnabled = false
         overlay.backgroundColor = .clear
         overlay.onLayout = { [weak self] in self?.relayout() }
-        wv.addSubview(overlay)
+        container.addSubview(overlay)
         for l in [box, content, boxMask, liveLayer, lassoLayer, selLayer, ring] as [CALayer] { l.contentsScale = scale; l.rasterizationScale = scale }
         box.masksToBounds = true
         box.mask = boxMask
@@ -159,11 +167,11 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         g.cancelsTouchesInView = true
         g.delaysTouchesBegan = true      // 受け取った Pencil の触れはページに渡さない（すぐ .began になるので遅れはない）
         g.delaysTouchesEnded = false
-        wv.addGestureRecognizer(g)
+        container.addGestureRecognizer(g)
         let h = UIHoverGestureRecognizer(target: self, action: #selector(hover(_:)))
         h.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]   // トラックパッドのポインタは数えない
         h.delegate = self
-        wv.addGestureRecognizer(h)
+        container.addGestureRecognizer(h)
 
         let sv = wv.scrollView
         obs = [
@@ -319,6 +327,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     }
     func began(_ t: UITouch, _ e: UIEvent) {
         send(["down": 1])
+        diagMoves = 0; diagStart = CACurrentMediaTime()
         if t.type == .pencil { contactCount += 1 }
         suppress = false
         guard let m = mapping() else { suppress = true; return }
@@ -346,6 +355,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         }
     }
     func moved(_ t: UITouch, _ e: UIEvent) {
+        diagMoves += 1
         if suppress { return }
         guard let m = mapping() else { return }
         let pts = points(e.coalescedTouches(for: t) ?? [t], m)
@@ -365,6 +375,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         }
     }
     func ended(_ t: UITouch, _ e: UIEvent, cancelled: Bool) {
+        diag(cancelled ? "cancelled" : "ended")
         defer { send(["up": 1]); mode = .none; suppress = false }
         holdWork?.cancel(); holdWork = nil; holdAnchor = nil
         pressWork?.cancel(); pressWork = nil; pressAnchor = nil
@@ -385,6 +396,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         }
     }
     func abortTouch() {
+        diag("abort")
         holdWork?.cancel(); holdWork = nil; holdAnchor = nil; pressWork?.cancel(); pressWork = nil; pressAnchor = nil
         if mode == .drag { endDrag() }
         live = []; liveRaw = []; liveShape = nil; drawLive([]); lassoPts = []; drawLasso()
