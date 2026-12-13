@@ -368,7 +368,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         case .draw:
             if let a = pressAnchor, hypot(p.x - a.x, p.y - a.y) * m.s >= pressMove { pressWork?.cancel(); pressWork = nil; pressAnchor = nil }
             if let shape = liveShape {   // 図形になったあと: 直線は終わりの点がペン先についてくる。ほかは変えない
-                if shape == "line", live.count == 2 { live[1] = p; drawLive([]) }
+                if shape == "line", live.count == 2 { live[1] = InkShapes.snapLine(live[0], p); drawLive([]) }
                 return
             }
             add(pts, m.s); drawLive(predicted(t, e, m)); armHold(p, m.s)

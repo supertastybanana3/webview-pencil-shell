@@ -13,6 +13,13 @@ enum InkShapes {
     }
     typealias P = CGPoint
     static func dist(_ a: P, _ b: P) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
+    // 直線: 縦・横から axisSnapDeg 以内なら、始点はそのままで終点をそろえる（図形になったあと終点を動かしているときも使う）
+    static func snapLine(_ a: P, _ b: P) -> P {
+        let deg = abs(atan2(b.y - a.y, b.x - a.x) * 180 / .pi).truncatingRemainder(dividingBy: 180)
+        if min(deg, 180 - deg) <= Tuning.axisSnapDeg { return P(x: b.x, y: a.y) }
+        if abs(deg - 90) <= Tuning.axisSnapDeg { return P(x: a.x, y: b.y) }
+        return b
+    }
     static func pathLen(_ p: [P]) -> CGFloat { var s: CGFloat = 0; for i in p.indices.dropFirst() { s += dist(p[i - 1], p[i]) }; return s }
 
     static func resample(_ p: [P], _ n: Int) -> [P] {
@@ -206,7 +213,7 @@ enum InkShapes {
             return nil
         }
         let sg = sagitta(p) / chord
-        if sg < Tuning.lineDev { return ("line", [raw[0], raw[raw.count - 1]]) }
+        if sg < Tuning.lineDev { return ("line", [raw[0], snapLine(raw[0], raw[raw.count - 1])]) }
         if sg < Tuning.minSag { return nil }
         if twoLines(p) { return nil }
         let pb = fitParabola(p), c = fitCircle(p)
