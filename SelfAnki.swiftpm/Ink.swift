@@ -20,6 +20,9 @@ struct InkStroke {
     var width: CGFloat
     var box: CGRect
     var shape: String?
+    var hex = ""          // 色（ページから届いた hex のまま。書き出し用）
+    var t0: Double = 0    // 書き始めの時刻（ミリ秒）
+    var dur: Double = 0   // 書いていた長さ（ミリ秒）
 }
 
 final class InkOverlay: UIView {
@@ -92,6 +95,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private(set) var tool = "pen"
     private var prevTool = "pen"
     private var color = UIColor.black
+    private var colorHex = "#000000"
     private var width: CGFloat = 2
     private var strokes: [InkStroke] = []
     private var nextId = 1
@@ -103,6 +107,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var liveRaw: [CGPoint] = []
     private var liveShape: String?
     private var liveColor = UIColor.black
+    private var liveHex = "#000000"
+    private var liveT0: Double = 0
     private var liveWidth: CGFloat = 2
     private var lassoPts: [CGPoint] = []
     private var selIds = Set<Int>()
@@ -349,7 +355,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         case "lasso":
             mode = .lasso; lassoPts = pts; drawLasso()
         default:
-            mode = .draw; live = []; liveRaw = []; liveShape = nil; liveColor = color; liveWidth = width
+            mode = .draw; live = []; liveRaw = []; liveShape = nil; liveColor = color; liveHex = colorHex; liveWidth = width
+            liveT0 = Date().timeIntervalSince1970 * 1000
             add(pts, m.s); drawLive(predicted(t, e, m))
             holdAnchor = nil; armHold(p0, m.s)
             armPress(p0, m.s)
@@ -411,10 +418,11 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private func commitLive() {
         pushUndo()
         if liveShape != nil, !liveRaw.isEmpty {   // 一画戻すで、まず手描きの形に戻るように（手描きを置いた状態を1つはさむ）
-            undoStack.append(strokes + [InkStroke(id: nextId, pts: liveRaw, color: liveColor, width: liveWidth, box: bounds(liveRaw), shape: nil)])
+            undoStack.append(strokes + [InkStroke(id: nextId, pts: liveRaw, color: liveColor, width: liveWidth, box: bounds(liveRaw), shape: nil, hex: liveHex, t0: liveT0)])
             nextId += 1
         }
-        let st = InkStroke(id: nextId, pts: live, color: liveColor, width: liveWidth, box: bounds(live), shape: liveShape)
+        let st = InkStroke(id: nextId, pts: live, color: liveColor, width: liveWidth, box: bounds(live), shape: liveShape,
+                           hex: liveHex, t0: liveT0, dur: Date().timeIntervalSince1970 * 1000 - liveT0)
         nextId += 1
         strokes.append(st)
         CATransaction.begin(); CATransaction.setDisableActions(true); layers.append(newLayer(st)); CATransaction.commit()
@@ -666,7 +674,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
                 setTool(t)
             }
         case "style":
-            if let c = Self.parseColor(d["color"]) { color = c }
+            if let c = Self.parseColor(d["color"]) { color = c; colorHex = d["color"] as? String ?? colorHex }
             if let w = (d["width"] as? NSNumber)?.doubleValue, w > 0 { width = CGFloat(w) }
         case "clear":
             interrupt()
@@ -681,6 +689,13 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             if let s = redoStack.popLast() { undoStack.append(strokes); strokes = s; selIds = []; selBox = nil; syncLayers(); sendSel(); sendCount() }
         case "delsel":
             deleteSel()
+        case "strokes":   // 今の書き込みを点の列のまま返す（数学のカードの解き筋を残す用。点は 0.1px に丸める）
+            let id = (d["id"] as? NSNumber)?.intValue ?? 0
+            let q = { (v: CGFloat) -> Double in (Double(v) * 10).rounded() / 10 }
+            let arr: [[String: Any]] = strokes.map { s in
+                ["c": s.hex, "w": Double(s.width), "s": s.shape.map { $0 as Any } ?? NSNull(), "t": [s.t0, s.dur], "p": s.pts.flatMap { [q($0.x), q($0.y)] }]
+            }
+            send(["strokes": arr, "id": id, "zone": [q(zone.width), q(zone.height)]])
         case "clearsel":
             clearSel()
         case "loopsel":   // ページで指の長押しを見た（指は殻に来ない）→ そこに囲みの線があれば選択に
