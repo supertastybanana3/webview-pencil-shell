@@ -115,6 +115,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var pressWork: DispatchWorkItem?
     private var pressAnchor: CGPoint?
     private var near = false
+    private var deselTap = false           // 選択の外に触れて選択を外した（そのまま離せば点を残さない）
     private(set) var contactCount = 0      // Pencil が触れた回数（スクイーズの取り消しで戻してよいかの判断に使う）
     private var obs: [NSKeyValueObservation] = []
     private var lastScale: CGFloat = 0
@@ -338,8 +339,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             let r = 10 / m.s
             if b.insetBy(dx: -r, dy: -r).contains(p0) { startDrag(p0); return }
             if t.type == .direct { suppress = true; return }
-            clearSel()
-        }
+            clearSel(); deselTap = true
+        } else { deselTap = false }
         if t.type == .direct { suppress = true; return }
         switch tool {
         case "eraser":
@@ -390,6 +391,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             if !cancelled { setSel(lassoPick(poly)) }
         case .draw:
             if !cancelled, liveShape == nil, let m = mapping() { add(points(e.coalescedTouches(for: t) ?? [t], m), m.s) }
+            if deselTap, let f = live.first, live.allSatisfy({ hypot($0.x - f.x, $0.y - f.y) * scale < 4 }) { live = [] }   // 選択を外すためのタップは点を残さない
+            deselTap = false
             if !live.isEmpty && !cancelled { commitLive() }
             live = []; liveRaw = []; liveShape = nil; drawLive([])
         case .pressed, .none: break
@@ -678,6 +681,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             if let s = redoStack.popLast() { undoStack.append(strokes); strokes = s; selIds = []; selBox = nil; syncLayers(); sendSel(); sendCount() }
         case "delsel":
             deleteSel()
+        case "clearsel":
+            clearSel()
         case "loopsel":   // ページで指の長押しを見た（指は殻に来ない）→ そこに囲みの線があれば選択に
             if let x = (d["x"] as? NSNumber)?.doubleValue, let y = (d["y"] as? NSNumber)?.doubleValue, mode == .none,
                let L = loopAt(CGPoint(x: x, y: y), rScreen: 18) { loopToSel(L) }
