@@ -196,19 +196,32 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     }
     @objc private func tick() {
         relayout()
+        // 拡大縮小の跳ね返り・スクロールの惰性など、動きが続いている間は止めない
+        let sv = webView?.scrollView
+        let moving = sv.map { $0.isZooming || $0.isZoomBouncing || $0.isDragging || $0.isDecelerating } ?? false
+        let animating = contentView().map { !($0.layer.animationKeys() ?? []).isEmpty || !(($0.superview?.layer.animationKeys()) ?? []).isEmpty } ?? false
+        if moving || animating { linkUntil = max(linkUntil, CACurrentMediaTime() + 0.2) }
         if CACurrentMediaTime() > linkUntil { link?.invalidate(); link = nil }
+    }
+    private func contentView() -> UIView? {
+        webView?.scrollView.subviews.first(where: { NSStringFromClass(type(of: $0)).contains("WKContentView") })
     }
 
     // ---- ページの座標 ⇔ 画面（overlay）: 画面 = o + ページ × s ----
+    // 画面に今見えている位置（presentation layer）で測る。拡大縮小の跳ね返りなどのアニメーション中は、ふつうの位置（行き先）と
+    // 見えている位置が違い、書き込みだけ先に行き先へ飛んで背景とずれていた（本人 12/14「稀に背景と独立に動く」）
     private func mapping() -> (o: CGPoint, s: CGFloat)? {
         guard let wv = webView else { return nil }
         let sv = wv.scrollView
-        if let cv = sv.subviews.first(where: { NSStringFromClass(type(of: $0)).contains("WKContentView") }) {
-            let o = cv.convert(CGPoint.zero, to: overlay), a = cv.convert(CGPoint(x: 1000, y: 0), to: overlay)
+        let ol = overlay.layer.presentation() ?? overlay.layer
+        if let cv = contentView() {
+            let cl = cv.layer.presentation() ?? cv.layer
+            let o = cl.convert(CGPoint.zero, to: ol), a = cl.convert(CGPoint(x: 1000, y: 0), to: ol)
             let s = (a.x - o.x) / 1000
             if s > 0.01 { return (o, s) }
         }
-        return (sv.convert(CGPoint.zero, to: overlay), max(sv.zoomScale, 0.01))
+        let sl = sv.layer.presentation() ?? sv.layer
+        return (sl.convert(CGPoint.zero, to: ol), max(sv.zoomScale, 0.01))
     }
     private func local(_ q: CGPoint, _ m: (o: CGPoint, s: CGFloat)) -> CGPoint {
         CGPoint(x: (q.x - m.o.x) / m.s - zone.minX, y: (q.y - m.o.y) / m.s - zone.minY)
