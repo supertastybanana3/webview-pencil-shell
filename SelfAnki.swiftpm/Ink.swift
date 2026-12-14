@@ -121,6 +121,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var pressWork: DispatchWorkItem?
     private var pressAnchor: CGPoint?
     private var near = false
+    private var ringSeen: CFTimeInterval = 0   // 消しゴムの丸を最後に出した（浮かせた Pencil の動き・消している点が届いた）時刻
+    private var ringWatch: DispatchWorkItem?
     private var deselTap = false           // 選択の外に触れて選択を外した（そのまま離せば点を残さない）
     private(set) var contactCount = 0      // Pencil が触れた回数（スクイーズの取り消しで戻してよいかの判断に使う）
     private var obs: [NSKeyValueObservation] = []
@@ -325,8 +327,19 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             let r = eraserR
             ring.path = CGPath(ellipseIn: CGRect(x: q.x - r, y: q.y - r, width: 2 * r, height: 2 * r), transform: nil)
             ring.isHidden = false
+            ringSeen = CACurrentMediaTime(); armRingWatch()
         } else { ring.isHidden = true }
         CATransaction.commit()
+    }
+    // Pencil が離れたのに「離れた」の知らせが来ないことがある（丸が前の位置に残っていた。本人 12/14）→ 動きが 0.6 秒届かなければ消す
+    private func armRingWatch() {
+        ringWatch?.cancel()
+        let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated {
+            guard let self, !self.ring.isHidden, self.mode != .erase else { return }
+            if CACurrentMediaTime() - self.ringSeen >= 0.6 { self.showRing(at: nil, nil) } else { self.armRingWatch() }
+        } }
+        ringWatch = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: w)
     }
 
     // ---- 入力 ----
@@ -630,7 +643,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         }
         setTool(to)
         send(["tool": to])
-        if to == "eraser", let hp = hoverPoint, let wv = webView { showRing(at: wv.convert(hp, to: overlay), mapping()) }
+        if to == "eraser", near, let hp = hoverPoint, let wv = webView { showRing(at: wv.convert(hp, to: overlay), mapping()) }   // Pencil を実際に浮かせているときだけ
     }
     private func setTool(_ t: String) {
         guard t != tool else { return }
