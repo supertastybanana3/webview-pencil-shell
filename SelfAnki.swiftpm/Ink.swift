@@ -537,13 +537,28 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         }
         return c
     }
-    // 線の点の半分以上が囲みの中なら選ぶ
+    private static func segCross(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ d: CGPoint) -> Bool {
+        func cr(_ o: CGPoint, _ p: CGPoint, _ q: CGPoint) -> CGFloat { (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x) }
+        return ((cr(c, d, a) > 0) != (cr(c, d, b) > 0)) && ((cr(a, b, c) > 0) != (cr(a, b, d) > 0))
+    }
+    // 線の一部でも囲みに入っていれば（点が中にある・線が囲みの縁を横切る）、その線全体を選ぶ。
+    // 前は点の半分以上が中のときだけで、全体を囲まないと選べなかった（本人 12/14）
     private func lassoPick(_ poly: [CGPoint], excluding: Int? = nil) -> Set<Int> {
         guard poly.count >= 3 else { return [] }
+        var x0 = CGFloat.infinity, y0 = CGFloat.infinity, x1 = -CGFloat.infinity, y1 = -CGFloat.infinity
+        for p in poly { x0 = min(x0, p.x); y0 = min(y0, p.y); x1 = max(x1, p.x); y1 = max(y1, p.y) }
         var out = Set<Int>()
         for s in strokes where s.id != excluding {
-            let n = s.pts.reduce(0) { $0 + (Self.inPoly($1, poly) ? 1 : 0) }
-            if n * 2 >= s.pts.count { out.insert(s.id) }
+            if s.box.maxX < x0 - 1 || s.box.minX > x1 + 1 || s.box.maxY < y0 - 1 || s.box.minY > y1 + 1 { continue }
+            if s.pts.contains(where: { Self.inPoly($0, poly) }) { out.insert(s.id); continue }
+            guard s.pts.count >= 2 else { continue }
+            var hit = false
+            outer: for i in 1..<s.pts.count {
+                let a = s.pts[i - 1], b = s.pts[i]
+                if max(a.x, b.x) < x0 || min(a.x, b.x) > x1 || max(a.y, b.y) < y0 || min(a.y, b.y) > y1 { continue }
+                for j in 0..<poly.count where Self.segCross(a, b, poly[j], poly[(j + 1) % poly.count]) { hit = true; break outer }
+            }
+            if hit { out.insert(s.id) }
         }
         return out
     }
