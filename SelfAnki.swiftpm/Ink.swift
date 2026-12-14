@@ -121,6 +121,9 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var pressWork: DispatchWorkItem?
     private var pressAnchor: CGPoint?
     private var near = false
+    // カードの中のスクロール（iframe の文書の scrollLeft/Top。ページが知らせてくる）。線はカードの文書の座標で持ち、スクロールに付いて動く。
+    // 前は枠（zone）の座標で持っていて、裏面のような長いカードをスクロールすると、カードの中身だけ動いて書き込みが置いていかれた（本人 12/14）
+    private var cardScroll = CGPoint.zero
     private var ringSeen: CFTimeInterval = 0   // 消しゴムの丸を最後に出した（浮かせた Pencil の動き・消している点が届いた）時刻
     private var ringWatch: DispatchWorkItem?
     private var deselTap = false           // 選択の外に触れて選択を外した（そのまま離せば点を残さない）
@@ -226,10 +229,10 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         return (sl.convert(CGPoint.zero, to: ol), max(sv.zoomScale, 0.01))
     }
     private func local(_ q: CGPoint, _ m: (o: CGPoint, s: CGFloat)) -> CGPoint {
-        CGPoint(x: (q.x - m.o.x) / m.s - zone.minX, y: (q.y - m.o.y) / m.s - zone.minY)
+        CGPoint(x: (q.x - m.o.x) / m.s - zone.minX + cardScroll.x, y: (q.y - m.o.y) / m.s - zone.minY + cardScroll.y)
     }
     private func inZone(_ p: CGPoint) -> Bool {
-        let g = CGPoint(x: p.x + zone.minX, y: p.y + zone.minY)
+        let g = CGPoint(x: p.x - cardScroll.x + zone.minX, y: p.y - cardScroll.y + zone.minY)
         return zone.contains(g) && !holes.contains { $0.contains(g) }
     }
     private var scale: CGFloat { max(lastScale, 0.01) }
@@ -283,7 +286,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         let vis = zoneScreen.intersection(overlay.bounds)
         let visR = vis.isNull ? CGRect.zero : vis
         box.frame = visR
-        content.frame = CGRect(x: zoneScreen.minX - visR.minX, y: zoneScreen.minY - visR.minY, width: zoneScreen.width, height: zoneScreen.height)
+        content.frame = CGRect(x: zoneScreen.minX - visR.minX - cardScroll.x * s, y: zoneScreen.minY - visR.minY - cardScroll.y * s, width: zoneScreen.width, height: zoneScreen.height)
         let key = "\(visR)|\(zoneScreen.origin)|\(s)|\(holes)"
         if key != maskKey {
             maskKey = key
@@ -572,7 +575,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     }
     private func clearSel() { if selBox != nil || !selIds.isEmpty { setSel([]) } }
     private func sendSel() {
-        if let b = selBox { send(["sel": [b.minX, b.minY, b.width, b.height]]) } else { send(["sel": NSNull()]) }
+        if let b = selBox { send(["sel": [b.minX - cardScroll.x, b.minY - cardScroll.y, b.width, b.height]]) } else { send(["sel": NSNull()]) }   // ページには枠の座標で
     }
     private func startDrag(_ p: CGPoint) {
         pushUndo(); dragLast = p; mode = .drag
@@ -703,6 +706,14 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             relayout()
             send(["ready": 1, "ver": 2])
             sendCount()
+        case "scroll":   // カードの中をスクロールした → 線もカードと一緒に動かす
+            let x = (d["x"] as? NSNumber)?.doubleValue ?? 0, y = (d["y"] as? NSNumber)?.doubleValue ?? 0
+            let p = CGPoint(x: x, y: y)
+            if p != cardScroll {
+                cardScroll = p
+                relayout()
+                if selBox != nil { sendSel() }
+            }
         case "zone":
             on = d["on"] as? Bool ?? false
             zone = Self.parseRect(d["rect"]) ?? .zero
@@ -736,12 +747,12 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             let arr: [[String: Any]] = strokes.map { s in
                 ["c": s.hex, "w": Double(s.width), "s": s.shape.map { $0 as Any } ?? NSNull(), "t": [s.t0, s.dur], "p": s.pts.flatMap { [q($0.x), q($0.y)] }]
             }
-            send(["strokes": arr, "id": id, "zone": [q(zone.width), q(zone.height)]])
+            send(["strokes": arr, "id": id, "zone": [q(zone.width), q(zone.height)], "coord": "doc", "scroll": [q(cardScroll.x), q(cardScroll.y)]])   // 点はカードの文書の座標
         case "clearsel":
             clearSel()
         case "loopsel":   // ページで指の長押しを見た（指は殻に来ない）→ そこに囲みの線があれば選択に
             if let x = (d["x"] as? NSNumber)?.doubleValue, let y = (d["y"] as? NSNumber)?.doubleValue, mode == .none,
-               let L = loopAt(CGPoint(x: x, y: y), rScreen: 18) { loopToSel(L) }
+               let L = loopAt(CGPoint(x: x + cardScroll.x, y: y + cardScroll.y), rScreen: 18) { loopToSel(L) }
         case "snap":   // カードの表示（ページ）を iPad 上で撮る。書き込みの層は入らない（PC で書き込みのベクターを同じ座標に重ねる＝ずれない）
             let id = (d["id"] as? NSNumber)?.intValue ?? 0
             snapCard(id)
@@ -770,7 +781,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     // 新しいページになった（開き直し・更新）→ 中身がまた hello と言うまで描かない
     func reset() {
         interrupt()
-        ready = false; on = false; tool = "pen"; prevTool = "pen"
+        ready = false; on = false; tool = "pen"; prevTool = "pen"; cardScroll = .zero
         strokes = []; undoStack = []; redoStack = []; selIds = []; selBox = nil; maskKey = ""
         syncLayers(); relayout()
     }
@@ -785,11 +796,12 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         let fmt = UIGraphicsImageRendererFormat()
         fmt.scale = min(2, 1400 / zone.width)
         fmt.opaque = true
-        let size = zone.size, list = strokes
+        let size = zone.size, list = strokes, sc = cardScroll
         let img = UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
             bg.setFill(); ctx.fill(CGRect(origin: .zero, size: size))
             let c = ctx.cgContext
             c.setLineCap(.round); c.setLineJoin(.round)
+            c.translateBy(x: -sc.x, y: -sc.y)   // 今見えている所を（線はカードの文書の座標）
             for st in list { c.addPath(Self.path(st.pts, 1)); c.setStrokeColor(st.color.cgColor); c.setLineWidth(st.width); c.strokePath() }
         }
         guard let data = img.jpegData(compressionQuality: 0.85) else { return nil }
