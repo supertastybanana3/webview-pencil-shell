@@ -714,11 +714,29 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         case "loopsel":   // ページで指の長押しを見た（指は殻に来ない）→ そこに囲みの線があれば選択に
             if let x = (d["x"] as? NSNumber)?.doubleValue, let y = (d["y"] as? NSNumber)?.doubleValue, mode == .none,
                let L = loopAt(CGPoint(x: x, y: y), rScreen: 18) { loopToSel(L) }
+        case "snap":   // カードの表示（ページ）を iPad 上で撮る。書き込みの層は入らない（PC で書き込みのベクターを同じ座標に重ねる＝ずれない）
+            let id = (d["id"] as? NSNumber)?.intValue ?? 0
+            snapCard(id)
         case "image":
             let id = (d["id"] as? NSNumber)?.intValue ?? 0
             let img: Any = image(bg: Self.parseColor(d["bg"]) ?? .white).map { $0 as Any } ?? NSNull()
             send(["image": img, "id": id])
         default: break
+        }
+    }
+    // カードの枠（zone）を、拡大していないときだけ撮る（拡大中は書き込みの座標と合わないので撮らない）。1.25 倍・JPEG
+    private func snapCard(_ id: Int) {
+        guard let wv = webView, let m = mapping(), abs(m.s - 1) < 0.01, zone.width > 1, zone.height > 1 else { send(["snap": NSNull(), "id": id]); return }
+        let r = CGRect(x: m.o.x + zone.minX, y: m.o.y + zone.minY, width: zone.width, height: zone.height)
+        let cfg = WKSnapshotConfiguration()
+        cfg.rect = overlay.convert(r, to: wv)
+        cfg.afterScreenUpdates = true
+        cfg.snapshotWidth = NSNumber(value: Double(zone.width * 1.25))
+        let w = Double(zone.width), h = Double(zone.height)
+        wv.takeSnapshot(with: cfg) { [weak self] img, _ in
+            guard let self else { return }
+            guard let img, let data = img.jpegData(compressionQuality: 0.72) else { self.send(["snap": NSNull(), "id": id]); return }
+            self.send(["snap": "data:image/jpeg;base64," + data.base64EncodedString(), "id": id, "w": w, "h": h])
         }
     }
     // 新しいページになった（開き直し・更新）→ 中身がまた hello と言うまで描かない
