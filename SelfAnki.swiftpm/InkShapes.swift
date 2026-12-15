@@ -6,7 +6,9 @@ import Foundation
 // 円に近い楕円は円にする（意図せず楕円になるのを避ける）
 enum InkShapes {
     struct Tuning {
-        static let minSize: CGFloat = 18, lineDev: CGFloat = 0.045, closeGap: CGFloat = 0.22
+        // 入力は画面の上の大きさ（pt）。noise＝大きさに関係なく許す手のぶれ（小さく書いた図形が割合の基準だけでは外れていた。本人 12/15）
+        static let noise: CGFloat = 0.6, minTurn: CGFloat = 1.6 * .pi
+        static let minSize: CGFloat = 10, lineDev: CGFloat = 0.045, closeGap: CGFloat = 0.22
         static let circleRms: CGFloat = 0.075, circleRatio: CGFloat = 0.80, ellipseRms: CGFloat = 0.06, ellipseGain: CGFloat = 0.55
         static let openRms: CGFloat = 0.03, minSag: CGFloat = 0.07, arcWin: CGFloat = 0.9, axisSnapDeg: CGFloat = 6
         static let polyEps: CGFloat = 0.05, polyTurn: CGFloat = 45, polyEdge: CGFloat = 0.06, rectAngle: CGFloat = 15
@@ -162,7 +164,7 @@ enum InkShapes {
     static func polygon(_ p: [P], _ size: CGFloat) -> (String, [P])? {
         let n = p.count; var far = 0, fd: CGFloat = 0
         for i in 1..<n { let d = dist(p[0], p[i]); if d > fd { fd = d; far = i } }
-        let q = p + [p[0]], eps = Tuning.polyEps * size; var idx = [0]
+        let q = p + [p[0]], eps = Tuning.polyEps * size + Tuning.noise; var idx = [0]
         dpIdx(q, 0, far, eps, &idx); idx.append(far); dpIdx(q, far, n, eps, &idx)
         var v = idx.map { q[$0] }
         var changed = true
@@ -175,7 +177,7 @@ enum InkShapes {
         }
         if v.count < 3 || v.count > 5 { return nil }
         let closed = v + [v[0]]
-        for pt in p { var m = CGFloat.infinity; for i in 1..<closed.count { m = min(m, ptSegD(pt, closed[i - 1], closed[i])) }; if m > Tuning.polyEdge * size { return nil } }
+        for pt in p { var m = CGFloat.infinity; for i in 1..<closed.count { m = min(m, ptSegD(pt, closed[i - 1], closed[i])) }; if m > Tuning.polyEdge * size + Tuning.noise { return nil } }
         for i in 1..<closed.count where dist(closed[i - 1], closed[i]) < 0.12 * size { return nil }
         if v.count == 4 {
             let angOk = (0..<4).allSatisfy { i in abs(180 - turnDeg(v[(i + 3) % 4], v[i], v[(i + 1) % 4]) - 90) <= Tuning.rectAngle }
@@ -196,28 +198,35 @@ enum InkShapes {
         return (0...n).map { i in let t = CGFloat(i) / CGFloat(n) * 2 * .pi, x = a * cos(t), y = b * sin(t); return P(x: c.x + x * ca - y * sa, y: c.y + x * sa + y * ca) }
     }
 
+    // 点の列が中心 c のまわりを回った角度（向き付き）
+    static func turned(_ p: [P], _ c: P) -> CGFloat {
+        var sweep: CGFloat = 0, prev = atan2(p[0].y - c.y, p[0].x - c.x)
+        for q in p { let t = atan2(q.y - c.y, q.x - c.x); var d = t - prev; while d > .pi { d -= 2 * .pi }; while d < -.pi { d += 2 * .pi }; sweep += d; prev = t }
+        return sweep
+    }
     static func recognize(_ raw: [P]) -> (kind: String, pts: [P])? {
         guard raw.count >= 6 else { return nil }
         var x0 = CGFloat.infinity, y0 = CGFloat.infinity, x1 = -CGFloat.infinity, y1 = -CGFloat.infinity
         for q in raw { x0 = min(x0, q.x); y0 = min(y0, q.y); x1 = max(x1, q.x); y1 = max(y1, q.y) }
         let size = max(x1 - x0, y1 - y0); if size < Tuning.minSize { return nil }
         let p = resample(raw, 96), chord = dist(p[0], p[p.count - 1])
-        if chord < Tuning.closeGap * size {
+        if chord < Tuning.closeGap * size + 2 * Tuning.noise {
             if let poly = polygon(p, size) { return (poly.0, poly.1) }
             let c = fitCircle(p), e = fitEllipse(p)
-            let circleOk = c.map { $0.rms / $0.r < Tuning.circleRms } ?? false
-            let ellipseOk = e.map { $0.rms / (($0.a + $0.b) / 2) < Tuning.ellipseRms } ?? false
+            // 中心のまわりをほぼ一周していること（短い弧を往復しただけで巨大な円になっていた。Astra A60）
+            let circleOk = c.map { $0.rms < Tuning.circleRms * $0.r + Tuning.noise && abs(turned(p, $0.c)) >= Tuning.minTurn } ?? false
+            let ellipseOk = e.map { $0.rms < Tuning.ellipseRms * (($0.a + $0.b) / 2) + Tuning.noise && abs(turned(p, $0.c)) >= Tuning.minTurn } ?? false
             if ellipseOk, let e, e.b / e.a <= Tuning.circleRatio, c == nil || e.rms < Tuning.ellipseGain * c!.rms { return ("ellipse", ring(e.c, e.a, e.b, e.ang)) }
             if circleOk, let c { return ("circle", ring(c.c, c.r, c.r, 0)) }
             if ellipseOk, let e, e.b / e.a > Tuning.circleRatio { let r = (e.a + e.b) / 2; return ("circle", ring(e.c, r, r, 0)) }
             return nil
         }
-        let sg = sagitta(p) / chord
-        if sg < Tuning.lineDev { return ("line", [raw[0], snapLine(raw[0], raw[raw.count - 1])]) }
-        if sg < Tuning.minSag { return nil }
+        let sag = sagitta(p)
+        if sag < Tuning.lineDev * chord + Tuning.noise { return ("line", [raw[0], snapLine(raw[0], raw[raw.count - 1])]) }
+        if sag < Tuning.minSag * chord + Tuning.noise { return nil }
         if twoLines(p) { return nil }
         let pb = fitParabola(p), c = fitCircle(p)
-        let pbOk = pb.map { $0.rms / chord < Tuning.openRms } ?? false, arcOk = c.map { $0.rms / chord < Tuning.openRms } ?? false
+        let pbOk = pb.map { $0.rms / chord < Tuning.openRms } ?? false, arcOk = c.map { $0.rms / chord < Tuning.openRms } ?? false   // 放物線・円弧にはぶれの許容を足さない（小さい字が曲線に化けるため）
         if arcOk, let c, !pbOk || c.rms < Tuning.arcWin * pb!.rms {
             var sweep: CGFloat = 0, prev = atan2(p[0].y - c.c.y, p[0].x - c.c.x)
             for q in p { let t = atan2(q.y - c.c.y, q.x - c.c.x); var d = t - prev; while d > .pi { d -= 2 * .pi }; while d < -.pi { d += 2 * .pi }; sweep += d; prev = t }

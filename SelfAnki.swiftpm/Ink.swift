@@ -121,6 +121,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var pressWork: DispatchWorkItem?
     private var pressAnchor: CGPoint?
     private var near = false
+    private var nearSent: CFTimeInterval = 0
     // カードの中のスクロール（iframe の文書の scrollLeft/Top。ページが知らせてくる）。線はカードの文書の座標で持ち、スクロールに付いて動く。
     // 前は枠（zone）の座標で持っていて、裏面のような長いカードをスクロールすると、カードの中身だけ動いて書き込みが置いていかれた（本人 12/14）
     private var cardScroll = CGPoint.zero
@@ -420,9 +421,11 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         switch mode {
         case .drag: endDrag()
         case .erase:
+            if !cancelled, let m = mapping() { eraseAlong(points(e.coalescedTouches(for: t) ?? [t], m), m.s) }
             lastEraser = nil; showRing(at: nil, nil)
             if erasedThisTouch { sendCount() }
         case .lasso:
+            if !cancelled, let m = mapping() { lassoPts += points(e.coalescedTouches(for: t) ?? [t], m) }
             let poly = lassoPts; lassoPts = []; drawLasso()
             if !cancelled { setSel(lassoPick(poly)) }
         case .draw:
@@ -485,14 +488,16 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     }
     private func holdFired() {
         holdWork = nil
-        guard mode == .draw, liveShape == nil, pressWork == nil, let r = InkShapes.recognize(live) else { return }
-        liveRaw = live; live = r.pts; liveShape = r.kind; drawLive([])
+        let s = scale   // 画面の上の大きさで判定する（拡大して書いた小さい図形も、画面で同じ大きさなら同じに認識する。12/15 本人「ペンを止めてるのに図形にならない」）
+        guard mode == .draw, liveShape == nil, pressWork == nil,
+              let r = InkShapes.recognize(live.map { CGPoint(x: $0.x * s, y: $0.y * s) }) else { return }
+        liveRaw = live; live = r.pts.map { CGPoint(x: $0.x / s, y: $0.y / s) }; liveShape = r.kind; drawLive([])
     }
 
     // ---- 囲って選択（手描きで閉じた囲みの線を長押し）----
     private func isLoop(_ s: InkStroke) -> Bool {
         if s.shape != nil || s.pts.count < 8 { return false }
-        let size = max(s.box.width, s.box.height); if size < 24 { return false }
+        let size = max(s.box.width, s.box.height); if size * scale < 24 { return false }   // 画面の上で 24pt
         let a = s.pts[0], b = s.pts[s.pts.count - 1]
         return hypot(a.x - b.x, a.y - b.y) < 0.3 * size
     }
@@ -577,13 +582,19 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private func sendSel() {
         if let b = selBox { send(["sel": [b.minX - cardScroll.x, b.minY - cardScroll.y, b.width, b.height]]) } else { send(["sel": NSNull()]) }   // ページには枠の座標で
     }
+    private var dragPushed = false
     private func startDrag(_ p: CGPoint) {
-        pushUndo(); dragLast = p; mode = .drag
+        dragPushed = false; dragLast = p; mode = .drag
         holdWork?.cancel(); pressWork?.cancel()
     }
     private func moveDrag(_ p: CGPoint) {
-        let dx = p.x - dragLast.x, dy = p.y - dragLast.y; dragLast = p
+        let dx = p.x - dragLast.x, dy = p.y - dragLast.y
         if dx == 0 && dy == 0 { return }
+        if !dragPushed {   // 画面で 2pt 動くまでは、まだ動かしていない（触っただけ）
+            if hypot(dx, dy) * scale < 2 { return }
+            pushUndo(); dragPushed = true
+        }
+        dragLast = p
         CATransaction.begin(); CATransaction.setDisableActions(true)
         for i in strokes.indices where selIds.contains(strokes[i].id) {
             strokes[i].pts = strokes[i].pts.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
@@ -594,7 +605,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         CATransaction.commit()
         paintSel()
     }
-    private func endDrag() { sendSel(); sendCount() }
+    private func endDrag() { sendSel(); if dragPushed { sendCount() }; dragPushed = false }
     private func deleteSel() {
         guard !selIds.isEmpty else { return }
         pushUndo()
@@ -674,7 +685,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     @objc private func hover(_ g: UIHoverGestureRecognizer) {
         switch g.state {
         case .began, .changed:
-            if !near { near = true; send(["near": 1]) }
+            let now = CACurrentMediaTime()
+            if !near || now - nearSent > 0.3 { near = true; nearSent = now; send(["near": 1]) }
             if mode != .erase { showRing(at: g.location(in: overlay), mapping()) }
         default:
             if near { near = false; send(["near": 0]) }
@@ -734,9 +746,11 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             strokes = []; selIds = []; selBox = nil
             syncLayers(); sendSel(); sendCount()
         case "undo":
+            if mode == .draw || mode == .erase || mode == .lasso || mode == .drag { interrupt(); return }   // 書きかけを捨てるだけ
             interrupt()
             if let s = undoStack.popLast() { redoStack.append(strokes); strokes = s; selIds = []; selBox = nil; syncLayers(); sendSel(); sendCount() }
         case "redo":
+            if mode != .none { interrupt(); return }
             interrupt()
             if let s = redoStack.popLast() { undoStack.append(strokes); strokes = s; selIds = []; selBox = nil; syncLayers(); sendSel(); sendCount() }
         case "delsel":
@@ -744,7 +758,12 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         case "strokes":   // 今の書き込みを点の列のまま返す（数学のカードの解き筋を残す用。点は 0.1px に丸める）
             let id = (d["id"] as? NSNumber)?.intValue ?? 0
             let q = { (v: CGFloat) -> Double in (Double(v) * 10).rounded() / 10 }
-            let arr: [[String: Any]] = strokes.map { s in
+            var all = strokes
+            if mode == .draw, live.count >= 2, !suppress {   // 書いている最中の線（実際の点だけ・先読みは入れない）
+                all.append(InkStroke(id: 0, pts: live, color: liveColor, width: liveWidth, box: .zero, shape: liveShape, hex: liveHex, t0: liveT0,
+                                     dur: Date().timeIntervalSince1970 * 1000 - liveT0))
+            }
+            let arr: [[String: Any]] = all.map { s in
                 ["c": s.hex, "w": Double(s.width), "s": s.shape.map { $0 as Any } ?? NSNull(), "t": [s.t0, s.dur], "p": s.pts.flatMap { [q($0.x), q($0.y)] }]
             }
             send(["strokes": arr, "id": id, "zone": [q(zone.width), q(zone.height)], "coord": "doc", "scroll": [q(cardScroll.x), q(cardScroll.y)]])   // 点はカードの文書の座標
@@ -781,7 +800,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     // 新しいページになった（開き直し・更新）→ 中身がまた hello と言うまで描かない
     func reset() {
         interrupt()
-        ready = false; on = false; tool = "pen"; prevTool = "pen"; cardScroll = .zero
+        ready = false; on = false; tool = "pen"; prevTool = "pen"; cardScroll = .zero; near = false
         strokes = []; undoStack = []; redoStack = []; selIds = []; selBox = nil; maskKey = ""
         syncLayers(); relayout()
     }
