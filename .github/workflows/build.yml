@@ -21,6 +21,11 @@ jobs:
         run: |
           sw_vers
           xcodebuild -version
+      - name: Shape recognizer test
+        timeout-minutes: 5
+        run: |
+          swiftc -O SelfAnki.swiftpm/InkShapes.swift tests/shapes/main.swift -o "$RUNNER_TEMP/shapes"
+          "$RUNNER_TEMP/shapes"
       - name: Build
         working-directory: SelfAnki.swiftpm
         env:

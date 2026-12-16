@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 // 描いて止めると図形になる。中身（Web）の app/shapes.mjs を Swift に写したもの（数字・手順は同じ。変えるときは両方を変える）
-// 直線・円・楕円・放物線・円弧・多角形（三角形・四角形・五角形。直角の四角形は長方形にそろえる）。当てはまらなければ nil
+// 直線・円・楕円・放物線・円弧・多角形（三〜六角形。直角の四角形は長方形、向かい合う辺が平行な四角形は平行四辺形にそろえる）。当てはまらなければ nil
 // 円に近い楕円は円にする（意図せず楕円になるのを避ける）
 enum InkShapes {
     struct Tuning {
@@ -11,7 +11,8 @@ enum InkShapes {
         static let minSize: CGFloat = 10, lineDev: CGFloat = 0.045, closeGap: CGFloat = 0.22
         static let circleRms: CGFloat = 0.075, circleRatio: CGFloat = 0.80, ellipseRms: CGFloat = 0.06, ellipseGain: CGFloat = 0.55
         static let openRms: CGFloat = 0.03, minSag: CGFloat = 0.07, arcWin: CGFloat = 0.9, axisSnapDeg: CGFloat = 6
-        static let polyEps: CGFloat = 0.05, polyTurn: CGFloat = 45, polyEdge: CGFloat = 0.06, rectAngle: CGFloat = 15
+        static let polyEps: CGFloat = 0.05, polyTurn: CGFloat = 20, polyEdge: CGFloat = 0.06, rectAngle: CGFloat = 15
+        static let polyRms: CGFloat = 0.022, polyWin: CGFloat = 0.6, polyFew: CGFloat = 1.5, paraAngle: CGFloat = 10, paraLen: CGFloat = 0.75
     }
     typealias P = CGPoint
     static func dist(_ a: P, _ b: P) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
@@ -161,37 +162,105 @@ enum InkShapes {
         }
         out.append(v[v.count - 1]); return out
     }
-    static func polygon(_ p: [P], _ size: CGFloat) -> (String, [P])? {
+    // 点の列にいちばん合う直線（通る点と向き）
+    struct Line { let c: P; let d: P }
+    static func lineFit(_ q: [P]) -> Line { let t = principalAngle(q); return Line(c: centroid(q), d: P(x: cos(t), y: sin(t))) }
+    static func cross2(_ l: Line, _ m: Line) -> P? {   // 2直線の交点（平行に近ければ nil）
+        let k = l.d.x * m.d.y - l.d.y * m.d.x
+        if abs(k) < 0.2 { return nil }
+        let t = ((m.c.x - l.c.x) * m.d.y - (m.c.y - l.c.y) * m.d.x) / k
+        return P(x: l.c.x + t * l.d.x, y: l.c.y + t * l.d.y)
+    }
+    // 角の番号の列 v → 各辺を、その辺の点（両端の角ばった所は除く）に合わせた直線にし、交点を角にした多角形（角が丸くても、辺に合う）と、そのずれ
+    struct PolyFit { let V: [P]; let worst: CGFloat; let rms: CGFloat }
+    static func polyFit(_ p: [P], _ v: [Int], _ size: CGFloat) -> PolyFit {
+        let n = p.count, m = v.count
+        var sides: [Line?] = []
+        for i in 0..<m {
+            let k = v[i], e = v[(i + 1) % m]
+            var L = (e - k + n) % n; if L == 0 { L = n }
+            let c = max(1, Int((CGFloat(L) * 0.12).rounded()))
+            var g: [P] = []
+            if c <= L - c { for j in c...(L - c) { g.append(p[(k + j) % n]) } }
+            sides.append(g.count >= 3 ? lineFit(g) : nil)
+        }
+        var V: [P] = []
+        for i in 0..<m {
+            let q = p[v[i]]
+            if let a = sides[(i - 1 + m) % m], let b = sides[i], let x = cross2(a, b), dist(x, q) < 0.15 * size + 2 * Tuning.noise { V.append(x) } else { V.append(q) }
+        }
+        var e2: CGFloat = 0, worst: CGFloat = 0
+        for q in p {
+            var d = CGFloat.infinity
+            for i in 0..<m { d = min(d, ptSegD(q, V[i], V[(i + 1) % m])) }
+            e2 += d * d; worst = max(worst, d)
+        }
+        return PolyFit(V: V, worst: worst, rms: (e2 / CGFloat(n)).squareRoot())
+    }
+    // 縦・横に近い辺はぴったり縦・横に
+    static func snapVec(_ v: P) -> P {
+        let deg = abs(atan2(v.y, v.x) * 180 / .pi).truncatingRemainder(dividingBy: 180)
+        if min(deg, 180 - deg) <= Tuning.axisSnapDeg { return P(x: v.x, y: 0) }
+        return abs(deg - 90) <= Tuning.axisSnapDeg ? P(x: 0, y: v.y) : v
+    }
+    // いちばん曲がりの小さい角（番号と曲がり）
+    static func flattest(_ p: [P], _ v: [Int]) -> (i: Int, turn: CGFloat) {
+        let m = v.count; var bi = 0, bt = CGFloat.infinity
+        for i in 0..<m { let t = turnDeg(p[v[(i - 1 + m) % m]], p[v[i]], p[v[(i + 1) % m]]); if t < bt { bt = t; bi = i } }
+        return (bi, bt)
+    }
+    // alt: 円・楕円としてのずれ（二乗平均）の小さい方。多角形の方がはっきり合うときだけ多角形にする
+    // （前は「45°以上曲がる所だけが角」で、鋭い平行四辺形の鈍い角（135°より開いた角）が落ちて図形にならなかった。本人 12/16）
+    static func polygon(_ p: [P], _ size: CGFloat, _ alt: CGFloat) -> (String, [P])? {
         let n = p.count; var far = 0, fd: CGFloat = 0
         for i in 1..<n { let d = dist(p[0], p[i]); if d > fd { fd = d; far = i } }
         let q = p + [p[0]], eps = Tuning.polyEps * size + Tuning.noise; var idx = [0]
         dpIdx(q, 0, far, eps, &idx); idx.append(far); dpIdx(q, far, n, eps, &idx)
-        var v = idx.map { q[$0] }
-        var changed = true
-        while changed && v.count > 3 {
-            changed = false
-            for i in 0..<v.count {
-                let a = v[(i - 1 + v.count) % v.count], b = v[i], c = v[(i + 1) % v.count]
-                if turnDeg(a, b, c) < Tuning.polyTurn { v.remove(at: i); changed = true; break }
+        var v = idx.map { $0 % n }
+        while v.count > 3 { let f = flattest(p, v); if f.turn >= Tuning.polyTurn { break }; v.remove(at: f.i) }
+        if v.count < 3 || v.count > 6 { return nil }
+        // 角を減らした形も作り、角の少ない形で十分合うならそちらにする（手のぶれで余計な角が付くのを防ぐ）
+        var best: PolyFit? = nil, least = CGFloat.infinity
+        while true {
+            let f = polyFit(p, v, size)
+            if f.worst <= Tuning.polyEdge * size + Tuning.noise, f.rms <= Tuning.polyRms * size + Tuning.noise / 2, f.rms <= Tuning.polyWin * alt,
+               best == nil || f.rms <= Tuning.polyFew * least + Tuning.noise / 4 {
+                best = f; least = min(least, f.rms)
             }
+            if v.count <= 3 { break }
+            v.remove(at: flattest(p, v).i)
         }
-        if v.count < 3 || v.count > 5 { return nil }
-        let closed = v + [v[0]]
-        for pt in p { var m = CGFloat.infinity; for i in 1..<closed.count { m = min(m, ptSegD(pt, closed[i - 1], closed[i])) }; if m > Tuning.polyEdge * size + Tuning.noise { return nil } }
-        for i in 1..<closed.count where dist(closed[i - 1], closed[i]) < 0.12 * size { return nil }
-        if v.count == 4 {
-            let angOk = (0..<4).allSatisfy { i in abs(180 - turnDeg(v[(i + 3) % 4], v[i], v[(i + 1) % 4]) - 90) <= Tuning.rectAngle }
+        guard let V = best?.V else { return nil }
+        let m = V.count, closed = V + [V[0]]
+        for i in 1..<closed.count where dist(closed[i - 1], closed[i]) < 0.12 * size { return nil }   // 辺の短すぎるもの（角の重複）は不可
+        if m == 4 {
+            let angOk = (0..<4).allSatisfy { i in abs(180 - turnDeg(V[(i + 3) % 4], V[i], V[(i + 1) % 4]) - 90) <= Tuning.rectAngle }
             if angOk {
                 var sx: CGFloat = 0, sy: CGFloat = 0
                 for i in 0..<4 { let a = atan2(closed[i + 1].y - closed[i].y, closed[i + 1].x - closed[i].x) * 4; sx += cos(a); sy += sin(a) }
                 var th = atan2(sy, sx) / 4; if abs(th) * 180 / .pi <= Tuning.axisSnapDeg { th = 0 }
-                let R = rot(v, th), xs = R.map { $0.x }.sorted(), ys = R.map { $0.y }.sorted()
+                let R = rot(V, th), xs = R.map { $0.x }.sorted(), ys = R.map { $0.y }.sorted()
                 let x0 = (xs[0] + xs[1]) / 2, x1 = (xs[2] + xs[3]) / 2, y0 = (ys[0] + ys[1]) / 2, y1 = (ys[2] + ys[3]) / 2
                 let c = [P(x: x0, y: y0), P(x: x1, y: y0), P(x: x1, y: y1), P(x: x0, y: y1), P(x: x0, y: y0)].map { unrot($0, th) }
                 return ("rectangle", densify(c))
             }
+            // 平行四辺形: 向かい合う辺がどちらもほぼ平行 → ぴったり平行・同じ長さに。縦横に近い辺は縦横に
+            let E: [P] = (0..<4).map { i in P(x: closed[i + 1].x - closed[i].x, y: closed[i + 1].y - closed[i].y) }
+            func par(_ a: P, _ b: P) -> Bool {
+                let la = hypot(a.x, a.y), lb = hypot(b.x, b.y)
+                let cosv: CGFloat = -(a.x * b.x + a.y * b.y) / la / lb
+                let ang: CGFloat = acos(max(-1, min(1, cosv))) * 180 / .pi
+                return ang <= Tuning.paraAngle && min(la, lb) / max(la, lb) >= Tuning.paraLen
+            }
+            if par(E[0], E[2]) && par(E[1], E[3]) {
+                let a = snapVec(P(x: (E[0].x - E[2].x) / 2, y: (E[0].y - E[2].y) / 2))
+                let b = snapVec(P(x: (E[1].x - E[3].x) / 2, y: (E[1].y - E[3].y) / 2))
+                let o = centroid(V)
+                func corner(_ i: CGFloat, _ j: CGFloat) -> P { P(x: o.x + (i * a.x + j * b.x) / 2, y: o.y + (i * a.y + j * b.y) / 2) }
+                return ("parallelogram", densify([corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1), corner(-1, -1)]))
+            }
         }
-        return (["", "", "", "triangle", "quadrilateral", "pentagon"][v.count], densify(closed))
+        return (["", "", "", "triangle", "quadrilateral", "pentagon", "hexagon"][m], densify(closed))
     }
     static func ring(_ c: P, _ a: CGFloat, _ b: CGFloat, _ ang: CGFloat, _ n: Int = 96) -> [P] {
         let ca = cos(ang), sa = sin(ang)
@@ -211,8 +280,8 @@ enum InkShapes {
         let size = max(x1 - x0, y1 - y0); if size < Tuning.minSize { return nil }
         let p = resample(raw, 96), chord = dist(p[0], p[p.count - 1])
         if chord < Tuning.closeGap * size + 2 * Tuning.noise {
-            if let poly = polygon(p, size) { return (poly.0, poly.1) }
             let c = fitCircle(p), e = fitEllipse(p)
+            if let poly = polygon(p, size, min(c?.rms ?? .infinity, e?.rms ?? .infinity)) { return (poly.0, poly.1) }
             // 中心のまわりをほぼ一周していること（短い弧を往復しただけで巨大な円になっていた。Astra A60）
             let circleOk = c.map { $0.rms < Tuning.circleRms * $0.r + Tuning.noise && abs(turned(p, $0.c)) >= Tuning.minTurn } ?? false
             let ellipseOk = e.map { $0.rms < Tuning.ellipseRms * (($0.a + $0.b) / 2) + Tuning.noise && abs(turned(p, $0.c)) >= Tuning.minTurn } ?? false
