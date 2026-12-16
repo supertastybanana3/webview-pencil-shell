@@ -30,7 +30,13 @@ check("parallelogram 45-55", "parallelogram", 0.95) { para(45, 55) }
 check("parallelogram 55-65", "parallelogram", 0.95) { para(55, 65) }
 check("circle", "circle", 0.97) { let a = 30 + rnd() * 100; return jit(ring(a, a * (0.93 + rnd() * 0.14), rnd() * 3), 1 + rnd() * 2) }
 check("ellipse", "ellipse", 0.95) { let a = 60 + rnd() * 100; return jit(ring(a, a * (0.4 + rnd() * 0.3), rnd() * 3), 1 + rnd() * 2) }
-check("rectangle", "rectangle", 0.95) { let w = 80 + rnd() * 200, h = 60 + rnd() * 150; return jit(poly([CGPoint(x: 300, y: 300), CGPoint(x: 300 + w, y: 300), CGPoint(x: 300 + w, y: 300 + h), CGPoint(x: 300, y: 300 + h)]), 1.5) }
+check("rectangle", "rectangle", 0.95) { let w = 120 + rnd() * 200, h = w * (0.4 + rnd() * 0.4); return jit(poly([CGPoint(x: 300, y: 300), CGPoint(x: 300 + w, y: 300), CGPoint(x: 300 + w, y: 300 + h), CGPoint(x: 300, y: 300 + h)]), 1.5) }
+check("square", "square", 0.97) { let a = 60 + rnd() * 200, b = a * (0.92 + rnd() * 0.16); return jit(poly([CGPoint(x: 300, y: 300), CGPoint(x: 300 + a, y: 300), CGPoint(x: 300 + a, y: 300 + b), CGPoint(x: 300, y: 300 + b)]), a * 0.008) }
+check("trapezoid", "trapezoid", 0.9) { let w = 150 + rnd() * 150, h = 60 + rnd() * 60, i = w * (0.15 + rnd() * 0.2); return jit(poly([CGPoint(x: 300, y: 300), CGPoint(x: 300 + w, y: 303), CGPoint(x: 300 + w - i, y: 300 - h), CGPoint(x: 300 + i, y: 298 - h)]), w * 0.006) }
+check("right trapezoid", "trapezoid", 0.95) { let w = 150 + rnd() * 150, h = 60 + rnd() * 100; return jit(poly([CGPoint(x: 300, y: 300), CGPoint(x: 300 + w, y: 302), CGPoint(x: 300 + w * 0.6, y: 300 - h), CGPoint(x: 303, y: 298 - h)]), w * 0.006) }
+check("irregular quad stays handwritten", "nil", 0.97) { let k = rnd() * 20; return jit(poly([CGPoint(x: 300, y: 300), CGPoint(x: 520 + k, y: 250), CGPoint(x: 470, y: 440 + k), CGPoint(x: 330, y: 400)]), 1.2) }
+check("irregular pentagon stays handwritten", "nil", 0.95) { let k = rnd() * 15; return jit(poly([CGPoint(x: 300, y: 300), CGPoint(x: 420, y: 250 - k), CGPoint(x: 520 + k, y: 300), CGPoint(x: 500, y: 350), CGPoint(x: 330, y: 420)]), 1.2) }
+check("regular hexagon", "hexagon", 0.8) { let r = 50 + rnd() * 60, a = rnd() * 6; return jit(poly((0..<6).map { CGPoint(x: 300 + r * cos(a + CGFloat($0) * .pi / 3), y: 300 + r * sin(a + CGFloat($0) * .pi / 3)) }), r * 0.01) }
 check("triangle", "triangle", 0.95) { jit(poly([CGPoint(x: 300, y: 200), CGPoint(x: 400 + rnd() * 100, y: 220 + rnd() * 40), CGPoint(x: 330 + rnd() * 60, y: 320 + rnd() * 80)]), 1.5) }
 check("line", "line", 0.93) { let L = 80 + rnd() * 300, t = rnd() * 6.28; return jit((0..<120).map { CGPoint(x: 300 + L * CGFloat($0) / 119 * cos(t), y: 300 + L * CGFloat($0) / 119 * sin(t)) }, 1.5) }
 // でたらめな線で止まらない・数でない座標を返さない
