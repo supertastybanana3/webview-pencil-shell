@@ -129,9 +129,10 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var holdAnchor: CGPoint?
     private var pressWork: DispatchWorkItem?
     private var pressAnchor: CGPoint?
-    // 囲みの長押しの間の見せ方（iPad の GoodNotes と同じ）: 押して pressVisSecs 動かなければ囲みの線を薄くし、押した所から点線を両側へ伸ばす。伸びきると選択
+    // 囲みの長押しの間の見せ方（iPad の GoodNotes と同じ。本人 12/19 のスクショ）: 押して pressVisSecs 動かなければ、囲みの線を太い青の線に替え、
+    // 押した所から点線を両側へ伸ばす（まだ点線になっていない所は青い線のまま）。伸びきると選択。押した所の点（ペン先の跡）は選択に変わるまで見せる
     private var pressVisWork: DispatchWorkItem?
-    private let sweepLayer = CAShapeLayer()
+    private let sweepLayer = CAShapeLayer(), loopHL = CAShapeLayer()
     private weak var sweepLoop: CAShapeLayer?
     private var near = false
     private var nearSent: CFTimeInterval = 0
@@ -181,12 +182,15 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         box.addSublayer(content)
         style(liveLayer)
         content.addSublayer(liveLayer)
+        loopHL.fillColor = nil; loopHL.lineWidth = 4.6; loopHL.lineCap = .round; loopHL.lineJoin = .round
+        loopHL.strokeColor = UIColor(red: 63 / 255, green: 121 / 255, blue: 184 / 255, alpha: 1).cgColor
         for l in [lassoLayer, selLayer, sweepLayer] {
-            l.fillColor = nil   // 投げ縄は塗らない。紫の破線（画面で幅 2・12 引いて 8 空ける）。GoodNotes と同じ
-            l.strokeColor = UIColor(red: 98 / 255, green: 64 / 255, blue: 1, alpha: 1).cgColor
-            l.lineWidth = 2; l.lineDashPattern = [12, 8]
+            l.fillColor = nil   // 投げ縄は塗らない。青の破線（画面で幅 2.4・7.5 引いて 4 空ける）。iPad の GoodNotes と同じ（本人 12/19 のスクショで測った）
+            l.strokeColor = UIColor(red: 48 / 255, green: 112 / 255, blue: 198 / 255, alpha: 1).cgColor
+            l.lineWidth = 2.4; l.lineDashPattern = [7.5, 4]
             content.addSublayer(l)
         }
+        content.insertSublayer(loopHL, below: liveLayer); content.insertSublayer(sweepLayer, below: liveLayer)   // 押した所の点が上に来るように
         ring.fillColor = UIColor(white: 0.5, alpha: 0.12).cgColor
         ring.strokeColor = UIColor(white: 0.55, alpha: 0.95).cgColor
         ring.lineWidth = 1
@@ -593,7 +597,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         pressWork?.cancel(); pressWork = nil; pressAnchor = nil
         sweepStop()
     }
-    // 囲みの線を薄くし、押した所から点線を両側へ伸ばす（押した所が真ん中に来るよう並べ直した輪郭で strokeStart/End を広げる。点線の模様は動かない）
+    // 囲みの線を太い青の線に替え、押した所から点線を両側へ伸ばす。点線は「押した所の真向かい（弧の長さで半周先）から一周する輪郭」を
+    // 真ん中（0.5）から両端へ、青い線は「押した所から一周する輪郭」を両端から真ん中へ、strokeStart/End で同じ速さで縮める（点線の模様は動かない）
     private func sweepStart() {
         pressVisWork = nil
         guard mode == .draw, let a = pressAnchor, let L = loopAt(a, rScreen: 12),
@@ -606,28 +611,39 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         guard total > 0 else { return }
         var k = 0, best = CGFloat.infinity
         for j in 0..<n { let d = hypot(o[j].x - a.x, o[j].y - a.y); if d < best { best = d; k = j } }
-        var m = 0; best = .infinity   // 押した所から弧の長さで半周先の点を始点に
-        for j in 0..<n { var u = cum[j] - cum[k]; if u < 0 { u += total }; let d = abs(u - total / 2); if d < best { best = d; m = j } }
-        var f = cum[k] - cum[m]; if f < 0 { f += total }; f /= total
-        let s = scale, path = CGMutablePath()
-        path.addLines(between: (Array(o[m...]) + Array(o[..<m]) + [o[m]]).map { CGPoint(x: $0.x * s, y: $0.y * s) })
+        let s = scale
+        func at(_ u0: CGFloat) -> CGPoint {   // 弧の長さ u0 の所の点（周回する）
+            var u = u0.truncatingRemainder(dividingBy: total); if u < 0 { u += total }
+            var j = 0; while j < n - 1 && cum[j + 1] < u { j += 1 }
+            let p = o[j], q = o[(j + 1) % n], seg = cum[j + 1] - cum[j], t = seg > 0 ? (u - cum[j]) / seg : 0
+            return CGPoint(x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t)
+        }
+        func ring(from u0: CGFloat) -> CGPath {   // 弧の長さ u0 から一周する輪郭
+            var pts = [at(u0)]
+            for w in 0...1 { for j in 0..<n { let u = cum[j] + CGFloat(w) * total; if u > u0 && u < u0 + total { pts.append(o[j]) } } }
+            pts.append(at(u0))
+            let path = CGMutablePath(); path.addLines(between: pts.map { CGPoint(x: $0.x * s, y: $0.y * s) }); return path
+        }
+        let s0 = cum[k]
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        sweepLayer.path = path; sweepLayer.strokeStart = 0; sweepLayer.strokeEnd = 1
-        layers[i].opacity = 0.3; sweepLoop = layers[i]
-        liveLayer.isHidden = true   // 押した所の点は見せない
+        sweepLayer.path = ring(from: s0 + total / 2); sweepLayer.strokeStart = 0; sweepLayer.strokeEnd = 1
+        loopHL.path = ring(from: s0); loopHL.strokeStart = 0.5; loopHL.strokeEnd = 0.5
+        layers[i].opacity = 0; sweepLoop = layers[i]
         CATransaction.commit()
         let d = max(0.05, pressSecs - pressVisSecs)
-        let a0 = CABasicAnimation(keyPath: "strokeStart"); a0.fromValue = f; a0.toValue = 0
-        let a1 = CABasicAnimation(keyPath: "strokeEnd"); a1.fromValue = f; a1.toValue = 1
-        for an in [a0, a1] { an.duration = d; an.timingFunction = CAMediaTimingFunction(name: .linear) }
-        sweepLayer.add(a0, forKey: "start"); sweepLayer.add(a1, forKey: "end")
+        func grow(_ l: CAShapeLayer, _ key: String, _ from: CGFloat, _ to: CGFloat) {
+            let an = CABasicAnimation(keyPath: key); an.fromValue = from; an.toValue = to
+            an.duration = d; an.timingFunction = CAMediaTimingFunction(name: .linear); l.add(an, forKey: key)
+        }
+        grow(sweepLayer, "strokeStart", 0.5, 0); grow(sweepLayer, "strokeEnd", 0.5, 1)
+        grow(loopHL, "strokeStart", 0, 0.5); grow(loopHL, "strokeEnd", 1, 0.5)
     }
     private func sweepStop() {
         pressVisWork?.cancel(); pressVisWork = nil
-        if sweepLayer.path == nil && sweepLoop == nil && !liveLayer.isHidden { return }
-        sweepLayer.removeAllAnimations()
+        if sweepLayer.path == nil && sweepLoop == nil { return }
+        sweepLayer.removeAllAnimations(); loopHL.removeAllAnimations()
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        sweepLayer.path = nil; sweepLoop?.opacity = 1; sweepLoop = nil; liveLayer.isHidden = false
+        sweepLayer.path = nil; loopHL.path = nil; sweepLoop?.opacity = 1; sweepLoop = nil
         CATransaction.commit()
     }
     private func pressFired() {
@@ -637,7 +653,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         live = []; liveRaw = []; liveShape = nil; drawLive([])
         mode = .pressed; pressedAt = a
         loopToSel(L)
-        sweepStop()   // 囲みの線はもう消えている。薄くしたのを戻すのは消えた層なので見えない
+        sweepStop()   // 囲みの線はもう消えている（消えた層の不透明度を戻すだけで見えない）。押した所の点も上の drawLive([]) で消えた
     }
     private func loopToSel(_ L: (loopId: Int, inside: Set<Int>)) {
         pushUndo()
