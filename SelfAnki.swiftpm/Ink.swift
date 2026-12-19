@@ -128,6 +128,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     // カードの中の拡大率（紙のカード: 紙を GoodNotes のように拡大縮小する。線は紙の座標で持ち、ここに付いて大きさも変わる。ふつうのカードは 1）
     // 紙の点 P は、枠の中で P × cardK − cardScroll に見える。回しても・つまんでも、線は紙と一緒に動く（12/19 本人「PDF への書き込みと違う」）
     private var cardK: CGFloat = 1
+    private var zoomUntil: CFTimeInterval = 0   // 紙をつまんで拡大率が変わっている最中（この時刻まで。線は作り直さず、層ごと拡大する）
+    private var scaleWork: DispatchWorkItem?
     private var ringSeen: CFTimeInterval = 0   // 消しゴムの丸を最後に出した（浮かせた Pencil の動き・消している点が届いた）時刻
     private var ringWatch: DispatchWorkItem?
     private var deselTap = false           // 選択の外に触れて選択を外した（そのまま離せば点を残さない）
@@ -162,6 +164,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         box.mask = boxMask
         box.isHidden = true
         overlay.layer.addSublayer(box)
+        content.anchorPoint = .zero   // つまんでいる間の拡大（content.transform）の原点を紙の左上に
         box.addSublayer(content)
         style(liveLayer)
         content.addSublayer(liveLayer)
@@ -201,7 +204,11 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private func kick() {
         relayout()
         linkUntil = CACurrentMediaTime() + 0.6
-        if link == nil { let l = CADisplayLink(target: self, selector: #selector(tick)); l.add(to: .main, forMode: .common); link = l }
+        if link == nil {
+            let l = CADisplayLink(target: self, selector: #selector(tick))
+            l.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)   // 120Hz の iPad で線がページに 1 コマ遅れない
+            l.add(to: .main, forMode: .common); link = l
+        }
     }
     @objc private func tick() {
         relayout()
@@ -294,7 +301,9 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         let vis = zoneScreen.intersection(overlay.bounds)
         let visR = vis.isNull ? CGRect.zero : vis
         box.frame = visR
-        content.frame = CGRect(x: m.o.x - visR.minX, y: m.o.y - visR.minY, width: zoneScreen.width, height: zoneScreen.height)   // 線の座標の原点（紙の左上）＝枠の左上からスクロールを引いた所
+        // 線の座標の原点（紙の左上）＝枠の左上からスクロールを引いた所。transform を掛けている間は frame を書けないので bounds と position で置く
+        content.bounds = CGRect(origin: .zero, size: zoneScreen.size)
+        content.position = CGPoint(x: m.o.x - visR.minX, y: m.o.y - visR.minY)
         let key = "\(visR)|\(zoneScreen.origin)|\(s)|\(holes)"
         if key != maskKey {
             maskKey = key
@@ -306,9 +315,25 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             boxMask.path = path
         }
         if abs(m.s - lastScale) > 0.0001 {   // 線を描く倍率＝ページの拡大 × カードの中の拡大
-            lastScale = m.s
-            for (l, st) in zip(layers, strokes) { paint(l, st, m.s) }
-            drawLive([]); drawLasso(); paintSel()
+            if (CACurrentMediaTime() < zoomUntil || webView?.scrollView.isZooming == true) && lastScale > 0 && mode == .none {   // ページそのものを指で拡大している間も同じ
+                // 紙をつまんでいる最中（12/19 本人「拡大縮小もあまりヌルヌルしない」）: 毎コマ全部の線の形を作り直さず、層ごと拡大する。
+                // 拡大率の知らせが 0.12 秒来なくなったら、その倍率で描き直す（くっきり）
+                let r = m.s / lastScale
+                content.transform = CATransform3DMakeScale(r, r, 1)
+                scaleWork?.cancel()
+                let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.relayout() } }
+                scaleWork = w
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: w)
+            } else {
+                scaleWork?.cancel(); scaleWork = nil
+                lastScale = m.s
+                content.transform = CATransform3DIdentity
+                for (l, st) in zip(layers, strokes) { paint(l, st, m.s) }
+                drawLive([]); drawLasso(); paintSel()
+            }
+        } else if !CATransform3DIsIdentity(content.transform) {
+            scaleWork?.cancel(); scaleWork = nil
+            content.transform = CATransform3DIdentity
         }
         if !show { ring.isHidden = true }
         CATransaction.commit()
@@ -375,7 +400,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         if t.type == .pencil { contactCount += 1 }
         suppress = false
         guard let m = mapping() else { suppress = true; return }
-        if abs(m.s - lastScale) > 0.0001 { relayout() }
+        if abs(m.s - lastScale) > 0.0001 || !CATransform3DIsIdentity(content.transform) { zoomUntil = 0; relayout() }   // つまんだ直後に書き始めた: その倍率で描き直してから
         let pts = points(e.coalescedTouches(for: t) ?? [t], m)
         guard let p0 = pts.last else { suppress = true; return }
         if let b = selBox {
@@ -730,6 +755,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             let k = CGFloat(min(max((d["k"] as? NSNumber)?.doubleValue ?? 1, 0.05), 20))
             let p = CGPoint(x: x, y: y)
             if p != cardScroll || k != cardK {
+                if k != cardK { zoomUntil = CACurrentMediaTime() + 0.12 }
                 cardScroll = p; cardK = k
                 relayout()
                 if selBox != nil { sendSel() }

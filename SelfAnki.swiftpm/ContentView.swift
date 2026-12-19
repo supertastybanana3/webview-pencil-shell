@@ -99,6 +99,24 @@ final class KeyWebView: WKWebView {
 struct WebShell: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
+    // ページの描き直し（requestAnimationFrame）を 120 コマに。WebKit は既定で 60 コマに抑えていて、紙を指で動かす・つまむのが
+    // ネイティブの拡大（120 コマ）よりぎこちなかった（12/19 本人「拡大縮小もあまりヌルヌルしない」）。Safari の機能フラグ
+    // 「Prefer Page Rendering Updates near 60fps」と同じ設定。公開の口が無いので、WKPreferences の非公開の口が有る版でだけ切る（無ければ何もしない）
+    static func allow120fps(_ prefs: WKPreferences) {
+        let key = "PreferPageRenderingUpdatesNear60FPSEnabled"
+        let cls: AnyObject = WKPreferences.self
+        typealias SetFn = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
+        for (list, setter) in [("_features", "_setEnabled:forFeature:"), ("_internalDebugFeatures", "_setEnabled:forInternalDebugFeature:"), ("_experimentalFeatures", "_setEnabled:forExperimentalFeature:")] {
+            let ls = NSSelectorFromString(list), ss = NSSelectorFromString(setter), ks = NSSelectorFromString("key")
+            guard cls.responds(to: ls), prefs.responds(to: ss),
+                  let arr = cls.perform(ls)?.takeUnretainedValue() as? [NSObject] else { continue }
+            for f in arr where f.responds(to: ks) && (f.perform(ks)?.takeUnretainedValue() as? String) == key {
+                unsafeBitCast(prefs.method(for: ss), to: SetFn.self)(prefs, ss, false, f)
+                return
+            }
+        }
+    }
+
     func makeUIView(context: Context) -> UIView {
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
@@ -106,7 +124,9 @@ struct WebShell: UIViewRepresentable {
         cfg.websiteDataStore = .default()                    // 端末に残す保存（IndexedDB・localStorage・Service Worker）
         cfg.limitsNavigationsToAppBoundDomains = true        // これが無いと WKWebView では Service Worker が動かない
         cfg.userContentController.add(context.coordinator, name: "sa")   // ページ → 殻（文字を打つ欄に入った・出た）
+        Self.allow120fps(cfg.preferences)
         let wv = KeyWebView(frame: .zero, configuration: cfg)
+        wv.isInspectable = true   // Mac の Safari から中身を調べられるように（iPad の設定で Web インスペクタを入れたときだけ）
         wv.onKey = { [weak coord = context.coordinator] k, m in coord?.sendKey(k, m) }
         wv.isOpaque = false
         wv.backgroundColor = .black
