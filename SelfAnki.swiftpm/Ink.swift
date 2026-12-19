@@ -106,6 +106,11 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var live: [CGPoint] = []
     private var liveRaw: [CGPoint] = []
     private var liveShape: String?
+    // 図形になったあと、離すまでペン先で大きさ・向きを変える（GoodNotes の「描いて止める」）。base＝図形になった時の形、pivot＝軸、v0＝軸からペン先へ（画面で 4pt 離れるまでは nil）
+    private var shapeHold: (base: [CGPoint], pivot: CGPoint, rot: Bool, v0: CGVector?)?
+    // Pencil（または選択をつかんだ指）が触れている間に紙のカードから届いた位置。書いている間は線を動かさず、離したときに合わせる
+    private var touching = false
+    private var heldScroll: (p: CGPoint, k: CGFloat)?
     private var liveColor = UIColor.black
     private var liveHex = "#000000"
     private var liveT0: Double = 0
@@ -395,7 +400,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         return points(Array((e.predictedTouches(for: t) ?? []).prefix(2)), m).filter { hypot($0.x - last.x, $0.y - last.y) * m.s <= 12 }
     }
     func began(_ t: UITouch, _ e: UIEvent) {
-        send(["down": 1])
+        touching = true; heldScroll = nil
+        send(["down": 1, "x": Double(cardScroll.x), "y": Double(cardScroll.y), "k": Double(cardK)])   // 紙のカードは滑り・戻りを止めて、この位置に合わせる
         diagMoves = 0; diagStart = CACurrentMediaTime()
         if t.type == .pencil { contactCount += 1 }
         suppress = false
@@ -436,8 +442,9 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         case .lasso: lassoPts += pts; drawLasso()
         case .draw:
             if let a = pressAnchor, hypot(p.x - a.x, p.y - a.y) * m.s >= pressMove { pressWork?.cancel(); pressWork = nil; pressAnchor = nil }
-            if let shape = liveShape {   // 図形になったあと: 直線は終わりの点がペン先についてくる。ほかは変えない
+            if let shape = liveShape {   // 図形になったあと: 直線は終わりの点がペン先についてくる。ほかは軸の周りで大きさ・向きが変わる
                 if shape == "line", live.count == 2 { live[1] = InkShapes.snapLine(live[0], p); drawLive([]) }
+                else { shapeHoldMove(p, m.s) }
                 return
             }
             add(pts, m.s); drawLive(predicted(t, e, m)); armHold(p, m.s)
@@ -446,7 +453,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     }
     func ended(_ t: UITouch, _ e: UIEvent, cancelled: Bool) {
         diag(cancelled ? "cancelled" : "ended")
-        defer { send(["up": 1]); mode = .none; suppress = false }
+        defer { send(["up": 1]); mode = .none; suppress = false; touching = false; applyHeldScroll() }
         holdWork?.cancel(); holdWork = nil; holdAnchor = nil
         pressWork?.cancel(); pressWork = nil; pressAnchor = nil
         if suppress { live = []; drawLive([]); lassoPts = []; drawLasso(); return }
@@ -465,7 +472,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             if deselTap, let f = live.first, live.allSatisfy({ hypot($0.x - f.x, $0.y - f.y) * scale < 4 }) { live = [] }   // 選択を外すためのタップは点を残さない
             deselTap = false
             if !live.isEmpty && !cancelled { commitLive() }
-            live = []; liveRaw = []; liveShape = nil; drawLive([])
+            live = []; liveRaw = []; liveShape = nil; shapeHold = nil; drawLive([])
         case .pressed, .none: break
         }
     }
@@ -476,8 +483,9 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         live = []; liveRaw = []; liveShape = nil; drawLive([]); lassoPts = []; drawLasso()
         lastEraser = nil; showRing(at: nil, nil)
         if mode == .erase && erasedThisTouch { sendCount() }
-        mode = .none; suppress = false
+        mode = .none; suppress = false; shapeHold = nil
         send(["up": 1])
+        touching = false; applyHeldScroll()
     }
     private func commitLive() {
         pushUndo()
@@ -524,6 +532,25 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         guard mode == .draw, liveShape == nil, pressWork == nil,
               let r = InkShapes.recognize(live.map { CGPoint(x: $0.x * s, y: $0.y * s) }) else { return }
         liveRaw = live; live = r.pts.map { CGPoint(x: $0.x / s, y: $0.y / s) }; liveShape = r.kind; drawLive([])
+        shapeHold = nil
+        let b = bounds(live)
+        if r.kind != "line", !b.isNull, !live.isEmpty {
+            let open = r.kind == "arc" || r.kind == "parabola"
+            shapeHold = (base: live, pivot: open ? live[0] : CGPoint(x: b.midX, y: b.midY), rot: r.kind != "circle", v0: nil)
+            if let pen = liveRaw.last { shapeHoldMove(pen, s) }
+        }
+    }
+    // 軸からペン先までの長さの比で拡大・縮小し、向きの差で回す（円は回さない。4° 未満は回さない）。毎回、図形になった時の形から計算し直す
+    private func shapeHoldMove(_ p: CGPoint, _ s: CGFloat) {
+        guard let h = shapeHold else { return }
+        let v = CGVector(dx: p.x - h.pivot.x, dy: p.y - h.pivot.y), len = hypot(v.dx, v.dy)
+        guard let v0 = h.v0 else { if len * s >= 4 { shapeHold?.v0 = v }; return }
+        let k = max(0.05, len / max(hypot(v0.dx, v0.dy), 1e-6))
+        var a = h.rot ? atan2(v0.dx * v.dy - v0.dy * v.dx, v0.dx * v.dx + v0.dy * v.dy) : 0
+        if abs(a) < 4 * .pi / 180 { a = 0 }
+        let ca = cos(a) * k, sa = sin(a) * k, c = h.pivot
+        live = h.base.map { q in CGPoint(x: c.x + (q.x - c.x) * ca - (q.y - c.y) * sa, y: c.y + (q.x - c.x) * sa + (q.y - c.y) * ca) }
+        drawLive([])
     }
 
     // ---- 囲って選択（手描きで閉じた囲みの線を長押し）----
@@ -590,11 +617,12 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         var out = Set<Int>()
         for s in strokes where s.id != excluding {
             if s.box.maxX < x0 - 1 || s.box.minX > x1 + 1 || s.box.maxY < y0 - 1 || s.box.minY > y1 + 1 { continue }
-            if s.pts.contains(where: { Self.inPoly($0, poly) }) { out.insert(s.id); continue }
-            guard s.pts.count >= 2 else { continue }
+            let pts = Self.curvePts(s.pts)
+            if pts.contains(where: { Self.inPoly($0, poly) }) { out.insert(s.id); continue }
+            guard pts.count >= 2 else { continue }
             var hit = false
-            outer: for i in 1..<s.pts.count {
-                let a = s.pts[i - 1], b = s.pts[i]
+            outer: for i in 1..<pts.count {
+                let a = pts[i - 1], b = pts[i]
                 if max(a.x, b.x) < x0 || min(a.x, b.x) > x1 || max(a.y, b.y) < y0 || min(a.y, b.y) > y1 { continue }
                 for j in 0..<poly.count where Self.segCross(a, b, poly[j], poly[(j + 1) % poly.count]) { hit = true; break outer }
             }
@@ -674,8 +702,24 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             if !selIds.isEmpty { setSel(selIds.filter { id in strokes.contains { $0.id == id } }) }
         }
     }
+    // 画面に見えている線（path の中点をつなぐ2次曲線）を折れ線にした点。消しゴム・投げ縄・囲みの当たりはこれで測る（元の点どうしを直線で結ぶと、点がまばらな所で見えている線とずれる）
+    static func curvePts(_ pts: [CGPoint], tol: CGFloat = 0.1) -> [CGPoint] {
+        guard pts.count >= 3 else { return pts }
+        var out = [pts[0]], p0 = pts[0]
+        for i in 1..<(pts.count - 1) {
+            let a = pts[i], b = CGPoint(x: (a.x + pts[i + 1].x) / 2, y: (a.y + pts[i + 1].y) / 2)
+            let m = min(16, max(1, Int(ceil(sqrt(hypot(p0.x - 2 * a.x + b.x, p0.y - 2 * a.y + b.y) / (4 * tol))))))
+            for j in 1...m {
+                let t = CGFloat(j) / CGFloat(m), u = 1 - t
+                out.append(CGPoint(x: u * u * p0.x + 2 * u * t * a.x + t * t * b.x, y: u * u * p0.y + 2 * u * t * a.y + t * t * b.y))
+            }
+            p0 = b
+        }
+        out.append(pts[pts.count - 1])
+        return out
+    }
     private func hits(_ st: InkStroke, _ a: CGPoint, _ b: CGPoint, _ r: CGFloat) -> Bool {
-        let pts = st.pts
+        let pts = Self.curvePts(st.pts)
         if pts.count == 1 { return Self.segDist(a, b, pts[0], pts[0]) <= r }
         for i in 1..<pts.count where Self.segDist(a, b, pts[i - 1], pts[i]) <= r { return true }
         return false
@@ -740,7 +784,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private func interrupt() {
         if mode != .none { suppress = true }
         holdWork?.cancel(); holdWork = nil; pressWork?.cancel(); pressWork = nil
-        live = []; liveRaw = []; liveShape = nil; drawLive([]); lassoPts = []; drawLasso()
+        live = []; liveRaw = []; liveShape = nil; shapeHold = nil; drawLive([]); lassoPts = []; drawLasso()
         lastEraser = nil; showRing(at: nil, nil)
     }
     func handle(_ d: [String: Any]) {
@@ -754,12 +798,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             let x = (d["x"] as? NSNumber)?.doubleValue ?? 0, y = (d["y"] as? NSNumber)?.doubleValue ?? 0
             let k = CGFloat(min(max((d["k"] as? NSNumber)?.doubleValue ?? 1, 0.05), 20))
             let p = CGPoint(x: x, y: y)
-            if p != cardScroll || k != cardK {
-                if k != cardK { zoomUntil = CACurrentMediaTime() + 0.12 }
-                cardScroll = p; cardK = k
-                relayout()
-                if selBox != nil { sendSel() }
-            }
+            if touching && d["p"] != nil { heldScroll = (p: p, k: k); return }   // 紙のカード: 書いている間に届いた位置（止める前に送られた滑りの続き）は、離してから合わせる
+            setScroll(p, k)
         case "zone":
             on = d["on"] as? Bool ?? false
             zone = Self.parseRect(d["rect"]) ?? .zero
@@ -834,10 +874,18 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     // 新しいページになった（開き直し・更新）→ 中身がまた hello と言うまで描かない
     func reset() {
         interrupt()
-        ready = false; on = false; tool = "pen"; prevTool = "pen"; cardScroll = .zero; cardK = 1; near = false
+        ready = false; on = false; tool = "pen"; prevTool = "pen"; cardScroll = .zero; cardK = 1; near = false; heldScroll = nil
         strokes = []; undoStack = []; redoStack = []; selIds = []; selBox = nil; maskKey = ""
         syncLayers(); relayout()
     }
+    private func setScroll(_ p: CGPoint, _ k: CGFloat) {
+        guard p != cardScroll || k != cardK else { return }
+        if k != cardK { zoomUntil = CACurrentMediaTime() + 0.12 }
+        cardScroll = p; cardK = k
+        relayout()
+        if selBox != nil { sendSel() }
+    }
+    private func applyHeldScroll() { if let h = heldScroll { heldScroll = nil; setScroll(h.p, h.k) } }
     private func sendCount() { send(["count": strokes.count, "canUndo": !undoStack.isEmpty, "canRedo": !redoStack.isEmpty]) }
     private func send(_ o: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: o), let s = String(data: data, encoding: .utf8) else { return }
