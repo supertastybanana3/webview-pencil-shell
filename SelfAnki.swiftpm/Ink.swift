@@ -129,6 +129,10 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var holdAnchor: CGPoint?
     private var pressWork: DispatchWorkItem?
     private var pressAnchor: CGPoint?
+    // 囲みの長押しの間の見せ方（iPad の GoodNotes と同じ）: 押して pressVisSecs 動かなければ囲みの線を薄くし、押した所から点線を両側へ伸ばす。伸びきると選択
+    private var pressVisWork: DispatchWorkItem?
+    private let sweepLayer = CAShapeLayer()
+    private weak var sweepLoop: CAShapeLayer?
     private var near = false
     private var nearSent: CFTimeInterval = 0
     // カードの中のスクロール（iframe の文書の scrollLeft/Top。ページが知らせてくる）。線はカードの文書の座標で持ち、スクロールに付いて動く。
@@ -149,7 +153,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var link: CADisplayLink?
     private var linkUntil: CFTimeInterval = 0
     private let eraserR: CGFloat = 14       // 画面での半径（pt）
-    private let holdSecs = 0.5, holdMove: CGFloat = 3, pressSecs = 0.45, pressMove: CGFloat = 4
+    private let holdSecs = 0.5, holdMove: CGFloat = 3, pressSecs = 0.45, pressVisSecs = 0.1, pressMove: CGFloat = 4
     private var diagLeft = 12, diagMoves = 0, diagStart: CFTimeInterval = 0
     private func diag(_ ev: String, _ extra: [String: Any] = [:]) {
         guard diagLeft > 0 else { return }
@@ -177,7 +181,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         box.addSublayer(content)
         style(liveLayer)
         content.addSublayer(liveLayer)
-        for l in [lassoLayer, selLayer] {
+        for l in [lassoLayer, selLayer, sweepLayer] {
             l.fillColor = nil   // 投げ縄は塗らない。紫の破線（画面で幅 2・12 引いて 8 空ける）。GoodNotes と同じ
             l.strokeColor = UIColor(red: 98 / 255, green: 64 / 255, blue: 1, alpha: 1).cgColor
             l.lineWidth = 2; l.lineDashPattern = [12, 8]
@@ -443,7 +447,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         case .erase: eraseAlong(pts, m.s); showRing(at: t.preciseLocation(in: overlay), m)
         case .lasso: lassoPts += pts; drawLasso()
         case .draw:
-            if let a = pressAnchor, hypot(p.x - a.x, p.y - a.y) * m.s >= pressMove { pressWork?.cancel(); pressWork = nil; pressAnchor = nil }
+            if let a = pressAnchor, hypot(p.x - a.x, p.y - a.y) * m.s >= pressMove { cancelPress() }
             if let shape = liveShape {   // 図形になったあと: 直線は終わりの点がペン先についてくる。ほかは軸の周りで大きさ・向きが変わる
                 if shape == "line", live.count == 2 { live[1] = InkShapes.snapLine(live[0], p); drawLive([]) }
                 else { shapeHoldMove(p, m.s) }
@@ -459,7 +463,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         diag(cancelled ? "cancelled" : "ended")
         defer { send(["up": 1]); mode = .none; suppress = false; touching = false; applyHeldScroll() }
         holdWork?.cancel(); holdWork = nil; holdAnchor = nil
-        pressWork?.cancel(); pressWork = nil; pressAnchor = nil
+        cancelPress()
         if suppress { live = []; drawLive([]); lassoPts = []; drawLasso(); return }
         pressedAt = nil
         switch mode {
@@ -483,7 +487,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     }
     func abortTouch() {
         diag("abort")
-        holdWork?.cancel(); holdWork = nil; holdAnchor = nil; pressWork?.cancel(); pressWork = nil; pressAnchor = nil
+        holdWork?.cancel(); holdWork = nil; holdAnchor = nil; cancelPress()
         if mode == .drag { cancelDrag() }   // 動かしている途中で切れた → 動かす前に戻す
         pressedAt = nil
         live = []; liveRaw = []; liveShape = nil; drawLive([]); lassoPts = []; drawLasso()
@@ -575,20 +579,65 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         return nil
     }
     private func armPress(_ p: CGPoint, _ s: CGFloat) {
-        pressWork?.cancel(); pressWork = nil; pressAnchor = nil
+        cancelPress()
         guard loopAt(p, rScreen: 12) != nil else { return }
         pressAnchor = p
         let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.pressFired() } }
         pressWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + pressSecs, execute: w)
+        let v = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.sweepStart() } }
+        pressVisWork = v
+        DispatchQueue.main.asyncAfter(deadline: .now() + pressVisSecs, execute: v)
+    }
+    private func cancelPress() {
+        pressWork?.cancel(); pressWork = nil; pressAnchor = nil
+        sweepStop()
+    }
+    // 囲みの線を薄くし、押した所から点線を両側へ伸ばす（押した所が真ん中に来るよう並べ直した輪郭で strokeStart/End を広げる。点線の模様は動かない）
+    private func sweepStart() {
+        pressVisWork = nil
+        guard mode == .draw, let a = pressAnchor, let L = loopAt(a, rScreen: 12),
+              let i = strokes.firstIndex(where: { $0.id == L.loopId }), i < layers.count else { return }
+        let o = Self.curvePts(strokes[i].pts), n = o.count
+        guard n >= 3 else { return }
+        var cum: [CGFloat] = [0]
+        for j in 1...n { let p = o[j - 1], q = o[j % n]; cum.append(cum[j - 1] + hypot(q.x - p.x, q.y - p.y)) }
+        let total = cum[n]
+        guard total > 0 else { return }
+        var k = 0, best = CGFloat.infinity
+        for j in 0..<n { let d = hypot(o[j].x - a.x, o[j].y - a.y); if d < best { best = d; k = j } }
+        var m = 0; best = .infinity   // 押した所から弧の長さで半周先の点を始点に
+        for j in 0..<n { var u = cum[j] - cum[k]; if u < 0 { u += total }; let d = abs(u - total / 2); if d < best { best = d; m = j } }
+        var f = cum[k] - cum[m]; if f < 0 { f += total }; f /= total
+        let s = scale, path = CGMutablePath()
+        path.addLines(between: (Array(o[m...]) + Array(o[..<m]) + [o[m]]).map { CGPoint(x: $0.x * s, y: $0.y * s) })
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        sweepLayer.path = path; sweepLayer.strokeStart = 0; sweepLayer.strokeEnd = 1
+        layers[i].opacity = 0.3; sweepLoop = layers[i]
+        liveLayer.isHidden = true   // 押した所の点は見せない
+        CATransaction.commit()
+        let d = max(0.05, pressSecs - pressVisSecs)
+        let a0 = CABasicAnimation(keyPath: "strokeStart"); a0.fromValue = f; a0.toValue = 0
+        let a1 = CABasicAnimation(keyPath: "strokeEnd"); a1.fromValue = f; a1.toValue = 1
+        for an in [a0, a1] { an.duration = d; an.timingFunction = CAMediaTimingFunction(name: .linear) }
+        sweepLayer.add(a0, forKey: "start"); sweepLayer.add(a1, forKey: "end")
+    }
+    private func sweepStop() {
+        pressVisWork?.cancel(); pressVisWork = nil
+        if sweepLayer.path == nil && sweepLoop == nil && !liveLayer.isHidden { return }
+        sweepLayer.removeAllAnimations()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        sweepLayer.path = nil; sweepLoop?.opacity = 1; sweepLoop = nil; liveLayer.isHidden = false
+        CATransaction.commit()
     }
     private func pressFired() {
         pressWork = nil
-        guard mode == .draw, let a = pressAnchor, let L = loopAt(a, rScreen: 12) else { return }
+        guard mode == .draw, let a = pressAnchor, let L = loopAt(a, rScreen: 12) else { sweepStop(); return }
         pressAnchor = nil; holdWork?.cancel(); holdWork = nil
         live = []; liveRaw = []; liveShape = nil; drawLive([])
         mode = .pressed; pressedAt = a
         loopToSel(L)
+        sweepStop()   // 囲みの線はもう消えている。薄くしたのを戻すのは消えた層なので見えない
     }
     private func loopToSel(_ L: (loopId: Int, inside: Set<Int>)) {
         pushUndo()
@@ -672,7 +721,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var dragPushed = false
     private func startDrag(_ p: CGPoint) {
         dragPushed = false; dragLast = p; dragFrom = p; mode = .drag
-        holdWork?.cancel(); pressWork?.cancel()
+        holdWork?.cancel(); cancelPress()
     }
     private func moveDrag(_ p: CGPoint) {
         let dx = p.x - dragLast.x, dy = p.y - dragLast.y
@@ -777,7 +826,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             if mode == .draw, !live.isEmpty {   // 書き始めてから合図が届いた → その線は残さず、なぞった所を消す
                 let pts = liveRaw.isEmpty ? live : liveRaw
                 live = []; liveRaw = []; liveShape = nil; drawLive([])
-                holdWork?.cancel(); pressWork?.cancel()
+                holdWork?.cancel(); cancelPress()
                 mode = .erase; erasedThisTouch = false; lastEraser = nil
                 eraseAlong(pts, scale)
             } else if mode == .lasso { suppress = true; lassoPts = []; drawLasso() }
@@ -823,7 +872,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private func interrupt() {
         if mode == .drag && !suppress { cancelDrag() }
         if mode != .none { suppress = true }
-        holdWork?.cancel(); holdWork = nil; pressWork?.cancel(); pressWork = nil
+        holdWork?.cancel(); holdWork = nil; cancelPress()
         live = []; liveRaw = []; liveShape = nil; shapeHold = nil; drawLive([]); lassoPts = []; drawLasso()
         lastEraser = nil; showRing(at: nil, nil)
     }
