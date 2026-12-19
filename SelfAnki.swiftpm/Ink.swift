@@ -118,7 +118,11 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private var lassoPts: [CGPoint] = []
     private var selIds = Set<Int>()
     private var selBox: CGRect?
+    // 囲んだ形（投げ縄・囲みの線の、見えている線の点）。選択はこの形を点線で出し、内側と輪郭の近くでつかめる（GoodNotes と同じ。前は線を包む長方形）
+    private var selOutline: [CGPoint] = []
     private var dragLast = CGPoint.zero
+    private var dragFrom = CGPoint.zero
+    private var pressedAt: CGPoint?   // 囲みの長押しで選択に変えた点（離すまで。そのまま動かせば移動）
     private var erasedThisTouch = false
     private var lastEraser: CGPoint?
     private var holdWork: DispatchWorkItem?
@@ -357,7 +361,10 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     }
     private func paintSel() {
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        if let b = selBox { let s = scale, m: CGFloat = 6; selLayer.path = CGPath(rect: CGRect(x: (b.minX - m) * s, y: (b.minY - m) * s, width: (b.width + 2 * m) * s, height: (b.height + 2 * m) * s), transform: nil) }
+        if !selOutline.isEmpty, selBox != nil {
+            let s = scale, p = CGMutablePath()
+            p.addLines(between: selOutline.map { CGPoint(x: $0.x * s, y: $0.y * s) }); p.closeSubpath(); selLayer.path = p
+        } else if let b = selBox { let s = scale, m: CGFloat = 6; selLayer.path = CGPath(rect: CGRect(x: (b.minX - m) * s, y: (b.minY - m) * s, width: (b.width + 2 * m) * s, height: (b.height + 2 * m) * s), transform: nil) }
         else { selLayer.path = nil }
         for (l, st) in zip(layers, strokes) { let picked = selIds.contains(st.id); l.shadowRadius = picked ? 2.5 : 0; l.shadowOpacity = picked ? 0.95 : 0 }
         CATransaction.commit()
@@ -388,8 +395,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         guard ready, on, let m = mapping() else { return false }
         let p = local(t.preciseLocation(in: overlay), m)
         if t.type == .direct {   // 指: 選んだものの上だけ
-            guard let b = selBox else { return false }
-            let r = 10 / m.s; return b.insetBy(dx: -r, dy: -r).contains(p) && inZone(p)
+            return selGrab(p, m.s) && inZone(p)
         }
         return inZone(p)
     }
@@ -409,9 +415,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         if abs(m.s - lastScale) > 0.0001 || !CATransform3DIsIdentity(content.transform) { zoomUntil = 0; relayout() }   // つまんだ直後に書き始めた: その倍率で描き直してから
         let pts = points(e.coalescedTouches(for: t) ?? [t], m)
         guard let p0 = pts.last else { suppress = true; return }
-        if let b = selBox {
-            let r = 10 / m.s
-            if b.insetBy(dx: -r, dy: -r).contains(p0) { startDrag(p0); return }
+        if selBox != nil {
+            if selGrab(p0, m.s) { startDrag(p0); return }
             if t.type == .direct { suppress = true; return }
             clearSel(); deselTap = true
         } else { deselTap = false }
@@ -448,7 +453,9 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
                 return
             }
             add(pts, m.s); drawLive(predicted(t, e, m)); armHold(p, m.s)
-        case .pressed, .none: break
+        case .pressed:   // 長押しで選択に変えたあと、そのまま 6pt 以上動かしたら移動に入る（変えたときのペン先の小さな揺れでは動かさない）
+            if let a = pressedAt, selBox != nil, hypot(p.x - a.x, p.y - a.y) * m.s >= 6 { pressedAt = nil; startDrag(a); moveDrag(p) }
+        case .none: break
         }
     }
     func ended(_ t: UITouch, _ e: UIEvent, cancelled: Bool) {
@@ -457,8 +464,9 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         holdWork?.cancel(); holdWork = nil; holdAnchor = nil
         pressWork?.cancel(); pressWork = nil; pressAnchor = nil
         if suppress { live = []; drawLive([]); lassoPts = []; drawLasso(); return }
+        pressedAt = nil
         switch mode {
-        case .drag: endDrag()
+        case .drag: if cancelled { cancelDrag() } else { endDrag() }
         case .erase:
             if !cancelled, let m = mapping() { eraseAlong(points(e.coalescedTouches(for: t) ?? [t], m), m.s) }
             lastEraser = nil; showRing(at: nil, nil)
@@ -466,7 +474,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         case .lasso:
             if !cancelled, let m = mapping() { lassoPts += points(e.coalescedTouches(for: t) ?? [t], m) }
             let poly = lassoPts; lassoPts = []; drawLasso()
-            if !cancelled { setSel(lassoPick(poly)) }
+            if !cancelled { setSel(lassoPick(poly), outline: Self.curvePts(poly)) }
         case .draw:
             if !cancelled, liveShape == nil, let m = mapping() { add(points(e.coalescedTouches(for: t) ?? [t], m), m.s) }
             if deselTap, let f = live.first, live.allSatisfy({ hypot($0.x - f.x, $0.y - f.y) * scale < 4 }) { live = [] }   // 選択を外すためのタップは点を残さない
@@ -479,7 +487,8 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     func abortTouch() {
         diag("abort")
         holdWork?.cancel(); holdWork = nil; holdAnchor = nil; pressWork?.cancel(); pressWork = nil; pressAnchor = nil
-        if mode == .drag { endDrag() }
+        if mode == .drag { cancelDrag() }   // 動かしている途中で切れた → 動かす前に戻す
+        pressedAt = nil
         live = []; liveRaw = []; liveShape = nil; drawLive([]); lassoPts = []; drawLasso()
         lastEraser = nil; showRing(at: nil, nil)
         if mode == .erase && erasedThisTouch { sendCount() }
@@ -581,16 +590,18 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         guard mode == .draw, let a = pressAnchor, let L = loopAt(a, rScreen: 12) else { return }
         pressAnchor = nil; holdWork?.cancel(); holdWork = nil
         live = []; liveRaw = []; liveShape = nil; drawLive([])
-        mode = .pressed
+        mode = .pressed; pressedAt = a
         loopToSel(L)
     }
     private func loopToSel(_ L: (loopId: Int, inside: Set<Int>)) {
         pushUndo()
+        var outline: [CGPoint] = []
         if let i = strokes.firstIndex(where: { $0.id == L.loopId }) {
+            outline = Self.curvePts(strokes[i].pts)
             strokes.remove(at: i)
             if i < layers.count { layers.remove(at: i).removeFromSuperlayer() }
         }
-        setSel(L.inside)
+        setSel(L.inside, outline: outline)
         sendCount()
     }
 
@@ -630,13 +641,26 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         }
         return out
     }
-    private func setSel(_ ids: Set<Int>) {
+    // outline: 囲んだ形。省くと今の形のまま（消しゴムで選んだ線の一部が消えたとき）
+    private func setSel(_ ids: Set<Int>, outline: [CGPoint]? = nil) {
         selIds = ids
+        if let o = outline { selOutline = o.count > 2 ? o : [] }
         var b = CGRect.null
         for s in strokes where ids.contains(s.id) { b = b.union(s.box) }
-        selBox = ids.isEmpty || b.isNull ? nil : b
-        if selBox == nil { selIds = [] }
+        if b.isNull || ids.isEmpty { selBox = nil; selIds = []; selOutline = [] }
+        else { selBox = selOutline.isEmpty ? b : b.union(bounds(selOutline)) }
         paintSel(); sendSel()
+    }
+    // 選んだものをつかめる所: 囲んだ形の内側・輪郭から画面で 10pt 以内・選んだ線から 10pt 以内（凹んだ囲みの外の空白はつかまない）。形が無ければ長方形＋10pt
+    private func selGrab(_ p: CGPoint, _ s: CGFloat) -> Bool {
+        guard let b = selBox else { return false }
+        let r = 10 / max(s, 0.01)
+        guard b.insetBy(dx: -r, dy: -r).contains(p) else { return false }
+        let o = selOutline
+        if o.isEmpty { return true }
+        if Self.inPoly(p, o) { return true }
+        for i in 0..<o.count where InkShapes.ptSegD(p, o[i], o[(i + 1) % o.count]) <= r { return true }
+        return strokes.contains { selIds.contains($0.id) && hits($0, p, p, r + $0.width / 2) }
     }
     private func clearSel() { if selBox != nil || !selIds.isEmpty { setSel([]) } }
     private func sendSel() {
@@ -644,7 +668,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     }
     private var dragPushed = false
     private func startDrag(_ p: CGPoint) {
-        dragPushed = false; dragLast = p; mode = .drag
+        dragPushed = false; dragLast = p; dragFrom = p; mode = .drag
         holdWork?.cancel(); pressWork?.cancel()
     }
     private func moveDrag(_ p: CGPoint) {
@@ -653,6 +677,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         if !dragPushed {   // 画面で 2pt 動くまでは、まだ動かしていない（触っただけ）
             if hypot(dx, dy) * scale < 2 { return }
             pushUndo(); dragPushed = true
+            send(["selmove": 1])   // ページは「削除」を隠す（離したら新しい位置の sel を送る）
         }
         dragLast = p
         CATransaction.begin(); CATransaction.setDisableActions(true)
@@ -662,15 +687,26 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             if i < layers.count { paint(layers[i], strokes[i], scale) }
         }
         selBox = selBox?.offsetBy(dx: dx, dy: dy)
+        selOutline = selOutline.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
         CATransaction.commit()
         paintSel()
     }
     private func endDrag() { sendSel(); if dragPushed { sendCount() }; dragPushed = false }
+    // 動かしている途中で切れた（触れが取り消された・書きかけを捨てた）→ 動かす前に戻す
+    private func cancelDrag() {
+        defer { dragPushed = false }
+        guard dragPushed else { sendSel(); return }
+        if let s = undoStack.popLast() { strokes = s }
+        let dx = dragFrom.x - dragLast.x, dy = dragFrom.y - dragLast.y
+        selOutline = selOutline.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+        dragLast = dragFrom
+        syncLayers(); setSel(selIds); sendCount()
+    }
     private func deleteSel() {
         guard !selIds.isEmpty else { return }
         pushUndo()
         strokes.removeAll { selIds.contains($0.id) }
-        selIds = []; selBox = nil
+        selIds = []; selBox = nil; selOutline = []
         syncLayers(); sendSel(); sendCount()
     }
 
@@ -782,6 +818,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     // ---- ページとのやり取り ----
     // 触れている途中で線の並びが外から変わった（全部消した・戻した・進んだ・読み直した）→ そのタッチは離すまで何もしない
     private func interrupt() {
+        if mode == .drag && !suppress { cancelDrag() }
         if mode != .none { suppress = true }
         holdWork?.cancel(); holdWork = nil; pressWork?.cancel(); pressWork = nil
         live = []; liveRaw = []; liveShape = nil; shapeHold = nil; drawLive([]); lassoPts = []; drawLasso()
@@ -817,16 +854,16 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         case "clear":
             interrupt()
             if d["undoable"] as? Bool == true { if !strokes.isEmpty { pushUndo() } } else { undoStack = []; redoStack = [] }
-            strokes = []; selIds = []; selBox = nil
+            strokes = []; selIds = []; selBox = nil; selOutline = []
             syncLayers(); sendSel(); sendCount()
         case "undo":
             if mode == .draw || mode == .erase || mode == .lasso || mode == .drag { interrupt(); return }   // 書きかけを捨てるだけ
             interrupt()
-            if let s = undoStack.popLast() { redoStack.append(strokes); strokes = s; selIds = []; selBox = nil; syncLayers(); sendSel(); sendCount() }
+            if let s = undoStack.popLast() { redoStack.append(strokes); strokes = s; selIds = []; selBox = nil; selOutline = []; syncLayers(); sendSel(); sendCount() }
         case "redo":
             if mode != .none { interrupt(); return }
             interrupt()
-            if let s = redoStack.popLast() { undoStack.append(strokes); strokes = s; selIds = []; selBox = nil; syncLayers(); sendSel(); sendCount() }
+            if let s = redoStack.popLast() { undoStack.append(strokes); strokes = s; selIds = []; selBox = nil; selOutline = []; syncLayers(); sendSel(); sendCount() }
         case "delsel":
             deleteSel()
         case "strokes":   // 今の書き込みを点の列のまま返す（数学のカードの解き筋を残す用。点は 0.1px に丸める）
@@ -875,7 +912,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     func reset() {
         interrupt()
         ready = false; on = false; tool = "pen"; prevTool = "pen"; cardScroll = .zero; cardK = 1; near = false; heldScroll = nil
-        strokes = []; undoStack = []; redoStack = []; selIds = []; selBox = nil; maskKey = ""
+        strokes = []; undoStack = []; redoStack = []; selIds = []; selBox = nil; selOutline = []; maskKey = ""
         syncLayers(); relayout()
     }
     private func setScroll(_ p: CGPoint, _ k: CGFloat) {
