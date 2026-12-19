@@ -178,9 +178,9 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         style(liveLayer)
         content.addSublayer(liveLayer)
         for l in [lassoLayer, selLayer] {
-            l.fillColor = UIColor(red: 0.25, green: 0.61, blue: 1, alpha: 0.06).cgColor
-            l.strokeColor = UIColor(red: 0.25, green: 0.61, blue: 1, alpha: 0.95).cgColor
-            l.lineWidth = 1.2; l.lineDashPattern = [5, 4]
+            l.fillColor = nil   // 投げ縄は塗らない。紫の破線（画面で幅 2・12 引いて 8 空ける）。GoodNotes と同じ
+            l.strokeColor = UIColor(red: 98 / 255, green: 64 / 255, blue: 1, alpha: 1).cgColor
+            l.lineWidth = 2; l.lineDashPattern = [12, 8]
             content.addSublayer(l)
         }
         ring.fillColor = UIColor(white: 0.5, alpha: 0.12).cgColor
@@ -284,9 +284,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         l.path = Self.path(st.pts, s)
         l.strokeColor = st.color.cgColor
         l.lineWidth = st.width * s
-        let picked = selIds.contains(st.id)
-        l.shadowColor = UIColor(red: 0.25, green: 0.61, blue: 1, alpha: 1).cgColor
-        l.shadowOffset = .zero; l.shadowRadius = picked ? 2.5 : 0; l.shadowOpacity = picked ? 0.95 : 0
+        l.shadowOpacity = 0   // 選んだ線に光彩は付けない（GoodNotes は線の見た目を変えず、囲みの破線だけを出す）
     }
     private func newLayer(_ st: InkStroke) -> CAShapeLayer {
         let l = CAShapeLayer(); style(l); paint(l, st, scale); content.insertSublayer(l, below: liveLayer); return l
@@ -356,7 +354,7 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
     private func drawLasso() {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         if lassoPts.count < 2 { lassoLayer.path = nil }
-        else { let p = CGMutablePath(); p.addPath(Self.path(lassoPts, scale)); p.closeSubpath(); lassoLayer.path = p }
+        else { lassoLayer.path = Self.path(lassoPts, scale) }   // 描いている間は閉じない
         CATransaction.commit()
     }
     private func paintSel() {
@@ -366,7 +364,6 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
             p.addLines(between: selOutline.map { CGPoint(x: $0.x * s, y: $0.y * s) }); p.closeSubpath(); selLayer.path = p
         } else if let b = selBox { let s = scale, m: CGFloat = 6; selLayer.path = CGPath(rect: CGRect(x: (b.minX - m) * s, y: (b.minY - m) * s, width: (b.width + 2 * m) * s, height: (b.height + 2 * m) * s), transform: nil) }
         else { selLayer.path = nil }
-        for (l, st) in zip(layers, strokes) { let picked = selIds.contains(st.id); l.shadowRadius = picked ? 2.5 : 0; l.shadowOpacity = picked ? 0.95 : 0 }
         CATransaction.commit()
     }
     private func showRing(at q: CGPoint?, _ m: Map?) {
@@ -619,23 +616,29 @@ final class InkController: NSObject, UIGestureRecognizerDelegate {
         func cr(_ o: CGPoint, _ p: CGPoint, _ q: CGPoint) -> CGFloat { (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x) }
         return ((cr(c, d, a) > 0) != (cr(c, d, b) > 0)) && ((cr(a, b, c) > 0) != (cr(a, b, d) > 0))
     }
-    // 線の一部でも囲みに入っていれば（点が中にある・線が囲みの縁を横切る）、その線全体を選ぶ。
+    // 線の一部でも囲みに入っていれば（点が中にある・線のインクが囲みの縁にかかる）、その線全体を選ぶ。
     // 前は点の半分以上が中のときだけで、全体を囲まないと選べなかった（本人 12/14）
+    // 縁との当たりは線の中心でなくインクの幅（中心から線幅の半分）で測る。GoodNotes と同じ
     private func lassoPick(_ poly: [CGPoint], excluding: Int? = nil) -> Set<Int> {
         guard poly.count >= 3 else { return [] }
         var x0 = CGFloat.infinity, y0 = CGFloat.infinity, x1 = -CGFloat.infinity, y1 = -CGFloat.infinity
         for p in poly { x0 = min(x0, p.x); y0 = min(y0, p.y); x1 = max(x1, p.x); y1 = max(y1, p.y) }
         var out = Set<Int>()
         for s in strokes where s.id != excluding {
-            if s.box.maxX < x0 - 1 || s.box.minX > x1 + 1 || s.box.maxY < y0 - 1 || s.box.minY > y1 + 1 { continue }
+            let h = s.width / 2
+            if s.box.maxX < x0 - h - 1 || s.box.minX > x1 + h + 1 || s.box.maxY < y0 - h - 1 || s.box.minY > y1 + h + 1 { continue }
             let pts = Self.curvePts(s.pts)
             if pts.contains(where: { Self.inPoly($0, poly) }) { out.insert(s.id); continue }
-            guard pts.count >= 2 else { continue }
+            guard !pts.isEmpty else { continue }
+            let seg = pts.count >= 2 ? pts : [pts[0], pts[0]]
             var hit = false
-            outer: for i in 1..<pts.count {
-                let a = pts[i - 1], b = pts[i]
-                if max(a.x, b.x) < x0 || min(a.x, b.x) > x1 || max(a.y, b.y) < y0 || min(a.y, b.y) > y1 { continue }
-                for j in 0..<poly.count where Self.segCross(a, b, poly[j], poly[(j + 1) % poly.count]) { hit = true; break outer }
+            outer: for i in 1..<seg.count {
+                let a = seg[i - 1], b = seg[i]
+                if max(a.x, b.x) < x0 - h || min(a.x, b.x) > x1 + h || max(a.y, b.y) < y0 - h || min(a.y, b.y) > y1 + h { continue }
+                for j in 0..<poly.count {
+                    let c = poly[j], d = poly[(j + 1) % poly.count]
+                    if (h > 0 ? Self.segDist(a, b, c, d) <= h : Self.segCross(a, b, c, d)) { hit = true; break outer }
+                }
             }
             if hit { out.insert(s.id) }
         }
